@@ -23,10 +23,8 @@
   reproduces the same delegation commitment.
 - Added the proxy delegation circuit vectors,
   `test-vectors/proxy_delegation_circuit_v1.json`, which ship with the crate.
-  `zkp4_instance` pins the public-input packing and `share_secrets` pins the
-  share secrets derived from `dc_seed`. The tests recompute every case, and
-  `VOTING_CIRCUITS_WRITE_VECTORS=1 cargo test --locked --lib
-  write_circuit_vectors -- --ignored` rewrites the file as a contract change.
+  `zkp4_instance` pins the public-input packing, and the tests recompute
+  every case.
 
 ## v0.15.0
 
