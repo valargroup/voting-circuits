@@ -560,6 +560,44 @@ mod tests {
         );
     }
 
+    /// Pins the share secrets each layout derives from `dc_seed` (contracts
+    /// v1, §10): the shares after the split and shuffle, their El Gamal
+    /// randomness and their commitment blinds, hashed in share order. A
+    /// wallet derives them again on every pass, so a change here loses the
+    /// delegations of a round in progress.
+    #[test]
+    fn share_secrets_are_pinned() {
+        for (layout, digest) in [
+            (
+                ShareLayout::Standard,
+                [
+                    188, 13, 25, 34, 196, 48, 2, 157, 93, 162, 170, 42, 29, 172, 215, 132, 201,
+                    147, 233, 205, 7, 134, 255, 117, 137, 139, 14, 74, 228, 237, 75, 33,
+                ],
+            ),
+            (
+                ShareLayout::SingleShare,
+                [
+                    176, 190, 175, 17, 154, 244, 247, 77, 224, 102, 2, 160, 253, 156, 6, 245, 180,
+                    42, 92, 144, 127, 193, 31, 165, 37, 229, 151, 53, 147, 190, 182, 117,
+                ],
+            ),
+        ] {
+            let bundle = build(&Inputs {
+                layout,
+                ..Inputs::default()
+            })
+            .expect("valid inputs");
+            let mut state = blake2b_simd::Params::new().hash_length(32).to_state();
+            for (share, blind) in bundle.encrypted_shares.iter().zip(bundle.share_blinds) {
+                state.update(&share.plaintext_value.to_le_bytes());
+                state.update(&share.randomness);
+                state.update(&blind.to_repr());
+            }
+            assert_eq!(state.finalize().as_bytes(), digest, "{layout:?}");
+        }
+    }
+
     #[test]
     fn share_layout_numbers_are_pinned() {
         assert_eq!(ShareLayout::Standard as u8, 0);
