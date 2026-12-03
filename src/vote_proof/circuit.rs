@@ -114,10 +114,10 @@ use crate::{
 pub const K: u32 = 11;
 
 /// First share index assigned to the second El Gamal track.
-const ELGAMAL_TRACK_SPLIT: usize = 8;
+pub(crate) const ELGAMAL_TRACK_SPLIT: usize = 8;
 
 /// Number of condition-10 share hashes assigned to the primary track.
-const PRIMARY_SHARES_HASH_COUNT: usize = 2;
+pub(crate) const PRIMARY_SHARES_HASH_COUNT: usize = 2;
 
 pub(super) use van_integrity::DOMAIN_VAN;
 pub(super) use vote_commitment::DOMAIN_VC;
@@ -244,7 +244,7 @@ pub struct Config {
     /// - `advices[5]`: Poseidon partial S-box column.
     /// - `advices[6..9]`: Poseidon state columns + AddChip output.
     /// - `advices[9]`: range check running sum.
-    advices: [Column<Advice>; 10],
+    pub(crate) advices: [Column<Advice>; 10],
     /// Dedicated advice columns for condition 11's El Gamal operations.
     ///
     /// Separating these from [`Self::advices`] lets the floor planner overlap
@@ -310,9 +310,9 @@ pub struct Config {
     /// Inverse-witness checks on the second El Gamal track.
     nonzero_b: NonZeroConfig,
     /// Unsigned 30-bit fixed-base multiplication used for El Gamal C2 values.
-    spend_auth_g_fixed_base_30: SpendAuthGFixedBase30Config,
+    pub(crate) spend_auth_g_fixed_base_30: SpendAuthGFixedBase30Config,
     /// Unsigned 30-bit fixed-base multiplication on the second El Gamal track.
-    spend_auth_g_fixed_base_30_b: SpendAuthGFixedBase30Config,
+    pub(crate) spend_auth_g_fixed_base_30_b: SpendAuthGFixedBase30Config,
 }
 
 impl Config {
@@ -320,12 +320,12 @@ impl Config {
     ///
     /// Width 3 (P128Pow5T3 state size), rate 2 (absorbs 2 field elements
     /// per permutation — halves the number of rounds vs rate 1).
-    fn poseidon_chip(&self) -> PoseidonChip<pallas::Base, 3, 2> {
+    pub(crate) fn poseidon_chip(&self) -> PoseidonChip<pallas::Base, 3, 2> {
         PoseidonChip::construct(self.poseidon_config.clone())
     }
 
     /// Constructs a Poseidon chip on the condition-10 track.
-    fn hash_poseidon_chip(&self) -> PoseidonChip<pallas::Base, 3, 2> {
+    pub(crate) fn hash_poseidon_chip(&self) -> PoseidonChip<pallas::Base, 3, 2> {
         PoseidonChip::construct(self.hash_poseidon_config.clone())
     }
 
@@ -340,7 +340,7 @@ impl Config {
     }
 
     /// Constructs the ECC chip used by condition 11.
-    fn elgamal_ecc_chip(&self) -> EccChip<OrchardFixedBases> {
+    pub(crate) fn elgamal_ecc_chip(&self) -> EccChip<OrchardFixedBases> {
         EccChip::construct(
             self.elgamal_ecc_config.clone(),
             CircuitVersion::AnchoredBase,
@@ -348,7 +348,7 @@ impl Config {
     }
 
     /// Constructs the ECC chip used by the second condition-11 track.
-    fn elgamal_ecc_chip_b(&self) -> EccChip<OrchardFixedBases> {
+    pub(crate) fn elgamal_ecc_chip_b(&self) -> EccChip<OrchardFixedBases> {
         EccChip::construct(
             self.elgamal_ecc_config_b.clone(),
             CircuitVersion::AnchoredBase,
@@ -451,7 +451,7 @@ pub struct Circuit {
     /// table `(0,1), (1,2), ..., (50,2^50)` then proves `one_shifted == 2^proposal_id`.
     /// The bit-decomposition region uses this value to compute
     /// `proposal_authority_new = proposal_authority_old - one_shifted`.
-    pub(super) one_shifted: Value<pallas::Base>,
+    pub(crate) one_shifted: Value<pallas::Base>,
 
     // === Vote commitment construction (conditions 8–12) ===
 
@@ -460,7 +460,7 @@ pub struct Circuit {
     /// Voting share vector (16 random shares that sum to total_note_value).
     /// The decomposition is chosen by the prover for amount privacy: the
     /// on-chain El Gamal ciphertexts reveal no weight fingerprint.
-    pub(super) shares: [Value<pallas::Base>; 16],
+    pub(crate) shares: [Value<pallas::Base>; 16],
 
     // Condition 10 (Shares Hash Integrity): El Gamal ciphertext coordinates.
     // These are the coordinates of the curve points comprising each
@@ -478,7 +478,7 @@ pub struct Circuit {
 
     // Condition 10 (Shares Hash Integrity): per-share blind factors for blinded commitments.
     /// Random blind factors: share_comm_i = Poseidon(blind_i, c1_i_x, c2_i_x, c1_i_y, c2_i_y).
-    pub(super) share_blinds: [Value<pallas::Base>; 16],
+    pub(crate) share_blinds: [Value<pallas::Base>; 16],
 
     // Condition 11 (Encryption Integrity): El Gamal randomness and public key.
     /// El Gamal encryption randomness for each share (base field element,
@@ -493,7 +493,7 @@ pub struct Circuit {
 
     // Condition 12 (Vote Commitment Integrity): vote decision.
     /// The voter's choice (hidden inside the vote commitment).
-    pub(super) vote_decision: Value<pallas::Base>,
+    pub(crate) vote_decision: Value<pallas::Base>,
 }
 
 impl Circuit {
@@ -513,7 +513,7 @@ impl Circuit {
     /// - Condition 7 reuses all condition 2 witnesses except
     ///   `proposal_authority_old`, which is replaced by the
     ///   in-circuit `proposal_authority_new` from condition 6.
-    pub(super) fn with_van_witnesses(
+    pub(crate) fn with_van_witnesses(
         vote_comm_tree_path: Value<[pallas::Base; VOTE_COMM_TREE_DEPTH]>,
         vote_comm_tree_position: Value<u32>,
         vpk_g_d: Value<pallas::Affine>,
@@ -742,11 +742,199 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         }
     }
 
-    #[allow(non_snake_case)]
     fn synthesize(
         &self,
         config: Self::Config,
-        mut layouter: impl Layouter<pallas::Base>,
+        layouter: impl Layouter<pallas::Base>,
+    ) -> Result<(), plonk::Error> {
+        self.synthesize_with(&config, layouter, |layouter, share_cells| {
+            // ---------------------------------------------------------------
+            // Condition 10: Shares Hash Integrity (blinded commitments).
+            //
+            // share_comm_i = Poseidon(blind_i, c1_i_x, c2_i_x, c1_i_y, c2_i_y)
+            // shares_hash  = Poseidon(share_comm_0, ..., share_comm_15)
+            //
+            // The y-coordinates bind each share commitment to the exact curve
+            // point, preventing ciphertext sign-malleability attacks.
+            // The blind factors prevent on-chain observers from recomputing
+            // shares_hash. shares_hash is an internal wire; it is not bound to
+            // the instance column. Condition 11 constrains that each
+            // (c1_i_x, c2_i_x, c1_i_y, c2_i_y) is a valid El Gamal encryption
+            // of shares_i. Condition 12 computes the full vote commitment
+            // H(DOMAIN_VC, voting_round_id, shares_hash, proposal_id, vote_decision)
+            // and binds that value to the VOTE_COMMITMENT_PUBLIC_OFFSET public input.
+            // ---------------------------------------------------------------
+
+            let blinds: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
+                .map(|i| {
+                    assign_free_advice(
+                        layouter.namespace(|| format!("witness share_blind[{i}]")),
+                        config.advices[0],
+                        self.share_blinds[i],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .expect("always 16 elements");
+
+            let enc_c1: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
+                .map(|i| {
+                    assign_free_advice(
+                        layouter.namespace(|| format!("witness enc_c1_x[{i}]")),
+                        config.advices[0],
+                        self.enc_share_c1_x[i],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .expect("always 16 elements");
+
+            let enc_c2: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
+                .map(|i| {
+                    assign_free_advice(
+                        layouter.namespace(|| format!("witness enc_c2_x[{i}]")),
+                        config.advices[0],
+                        self.enc_share_c2_x[i],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .expect("always 16 elements");
+
+            let enc_c1_y: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
+                .map(|i| {
+                    assign_free_advice(
+                        layouter.namespace(|| format!("witness enc_c1_y[{i}]")),
+                        config.advices[0],
+                        self.enc_share_c1_y[i],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .expect("always 16 elements");
+
+            let enc_c2_y: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
+                .map(|i| {
+                    assign_free_advice(
+                        layouter.namespace(|| format!("witness enc_c2_y[{i}]")),
+                        config.advices[0],
+                        self.enc_share_c2_y[i],
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .expect("always 16 elements");
+
+            // Clone for Condition 11 before compute_shares_hash_in_circuit takes ownership.
+            let enc_c1_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
+                core::array::from_fn(|i| enc_c1[i].clone());
+            let enc_c2_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
+                core::array::from_fn(|i| enc_c2[i].clone());
+            let enc_c1_y_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
+                core::array::from_fn(|i| enc_c1_y[i].clone());
+            let enc_c2_y_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
+                core::array::from_fn(|i| enc_c2_y[i].clone());
+
+            let shares_hash = compute_shares_hash_in_circuit(
+                || config.poseidon_chip(),
+                || config.hash_poseidon_chip(),
+                PRIMARY_SHARES_HASH_COUNT,
+                layouter.namespace(|| "cond10: shares hash"),
+                blinds,
+                enc_c1,
+                enc_c2,
+                enc_c1_y,
+                enc_c2_y,
+            )?;
+
+            // ---------------------------------------------------------------
+            // Condition 11: Encryption Integrity.
+            //
+            // For each share i: C1_i = [r_i]*G, C2_i = [v_i]*G + [r_i]*ea_pk;
+            // Both coordinates of C1_i and C2_i are constrained to the
+            // witnessed enc_share cells. Implemented by the shared
+            // circuit::elgamal::prove_elgamal_encryptions gadget.
+            // ---------------------------------------------------------------
+            {
+                let r_cells: [_; 16] = (0..16usize)
+                    .map(|i| {
+                        let column = if i < ELGAMAL_TRACK_SPLIT {
+                            config.elgamal_advices[0]
+                        } else {
+                            config.elgamal_advices_b[0]
+                        };
+                        assign_free_advice(
+                            layouter.namespace(|| format!("witness r[{i}]")),
+                            column,
+                            self.share_randomness[i],
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .try_into()
+                    .expect("always 16 elements");
+
+                prove_elgamal_encryptions(
+                    config.elgamal_ecc_chip(),
+                    config.nonzero,
+                    &config.spend_auth_g_fixed_base_30,
+                    layouter.namespace(|| "cond11 El Gamal first track"),
+                    "cond11a",
+                    0..ELGAMAL_TRACK_SPLIT,
+                    self.ea_pk,
+                    EaPkInstanceLoc {
+                        instance: config.primary,
+                        x_row: EA_PK_X_PUBLIC_OFFSET,
+                        y_row: EA_PK_Y_PUBLIC_OFFSET,
+                    },
+                    share_cells.clone(),
+                    r_cells.clone(),
+                    enc_c1_cond11.clone(),
+                    enc_c2_cond11.clone(),
+                    enc_c1_y_cond11.clone(),
+                    enc_c2_y_cond11.clone(),
+                )?;
+                prove_elgamal_encryptions(
+                    config.elgamal_ecc_chip_b(),
+                    config.nonzero_b,
+                    &config.spend_auth_g_fixed_base_30_b,
+                    layouter.namespace(|| "cond11 El Gamal second track"),
+                    "cond11b",
+                    ELGAMAL_TRACK_SPLIT..16,
+                    self.ea_pk,
+                    EaPkInstanceLoc {
+                        instance: config.primary,
+                        x_row: EA_PK_X_PUBLIC_OFFSET,
+                        y_row: EA_PK_Y_PUBLIC_OFFSET,
+                    },
+                    share_cells,
+                    r_cells,
+                    enc_c1_cond11,
+                    enc_c2_cond11,
+                    enc_c1_y_cond11,
+                    enc_c2_y_cond11,
+                )?;
+            }
+
+            Ok(shares_hash)
+        })
+    }
+}
+
+impl Circuit {
+    /// Synthesizes conditions 1 to 9 and 12, which ZKP2 and ZKP2' share.
+    /// `conditions_10_11` constrains the summed and range-checked share cells
+    /// and returns the `shares_hash` cell that condition 12 commits to. The
+    /// region order is part of each circuit's verifying key.
+    #[allow(non_snake_case)]
+    pub(crate) fn synthesize_with<L: Layouter<pallas::Base>>(
+        &self,
+        config: &Config,
+        mut layouter: L,
+        conditions_10_11: impl FnOnce(
+            &mut L,
+            [AssignedCell<pallas::Base, pallas::Base>; 16],
+        )
+            -> Result<AssignedCell<pallas::Base, pallas::Base>, plonk::Error>,
     ) -> Result<(), plonk::Error> {
         // ---------------------------------------------------------------
         // Load the Sinsemilla generator lookup table.
@@ -1218,172 +1406,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             )?;
         }
 
-        // ---------------------------------------------------------------
-        // Condition 10: Shares Hash Integrity (blinded commitments).
-        //
-        // share_comm_i = Poseidon(blind_i, c1_i_x, c2_i_x, c1_i_y, c2_i_y)
-        // shares_hash  = Poseidon(share_comm_0, ..., share_comm_15)
-        //
-        // The y-coordinates bind each share commitment to the exact curve
-        // point, preventing ciphertext sign-malleability attacks.
-        // The blind factors prevent on-chain observers from recomputing
-        // shares_hash. shares_hash is an internal wire; it is not bound to
-        // the instance column. Condition 11 constrains that each
-        // (c1_i_x, c2_i_x, c1_i_y, c2_i_y) is a valid El Gamal encryption
-        // of shares_i. Condition 12 computes the full vote commitment
-        // H(DOMAIN_VC, voting_round_id, shares_hash, proposal_id, vote_decision)
-        // and binds that value to the VOTE_COMMITMENT_PUBLIC_OFFSET public input.
-        // ---------------------------------------------------------------
-
-        let blinds: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
-            .map(|i| {
-                assign_free_advice(
-                    layouter.namespace(|| format!("witness share_blind[{i}]")),
-                    config.advices[0],
-                    self.share_blinds[i],
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .expect("always 16 elements");
-
-        let enc_c1: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
-            .map(|i| {
-                assign_free_advice(
-                    layouter.namespace(|| format!("witness enc_c1_x[{i}]")),
-                    config.advices[0],
-                    self.enc_share_c1_x[i],
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .expect("always 16 elements");
-
-        let enc_c2: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
-            .map(|i| {
-                assign_free_advice(
-                    layouter.namespace(|| format!("witness enc_c2_x[{i}]")),
-                    config.advices[0],
-                    self.enc_share_c2_x[i],
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .expect("always 16 elements");
-
-        let enc_c1_y: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
-            .map(|i| {
-                assign_free_advice(
-                    layouter.namespace(|| format!("witness enc_c1_y[{i}]")),
-                    config.advices[0],
-                    self.enc_share_c1_y[i],
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .expect("always 16 elements");
-
-        let enc_c2_y: [AssignedCell<pallas::Base, pallas::Base>; 16] = (0..16)
-            .map(|i| {
-                assign_free_advice(
-                    layouter.namespace(|| format!("witness enc_c2_y[{i}]")),
-                    config.advices[0],
-                    self.enc_share_c2_y[i],
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .expect("always 16 elements");
-
-        // Clone for Condition 11 before compute_shares_hash_in_circuit takes ownership.
-        let enc_c1_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
-            core::array::from_fn(|i| enc_c1[i].clone());
-        let enc_c2_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
-            core::array::from_fn(|i| enc_c2[i].clone());
-        let enc_c1_y_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
-            core::array::from_fn(|i| enc_c1_y[i].clone());
-        let enc_c2_y_cond11: [AssignedCell<pallas::Base, pallas::Base>; 16] =
-            core::array::from_fn(|i| enc_c2_y[i].clone());
-
-        let shares_hash = compute_shares_hash_in_circuit(
-            || config.poseidon_chip(),
-            || config.hash_poseidon_chip(),
-            PRIMARY_SHARES_HASH_COUNT,
-            layouter.namespace(|| "cond10: shares hash"),
-            blinds,
-            enc_c1,
-            enc_c2,
-            enc_c1_y,
-            enc_c2_y,
-        )?;
-
-        // ---------------------------------------------------------------
-        // Condition 11: Encryption Integrity.
-        //
-        // For each share i: C1_i = [r_i]*G, C2_i = [v_i]*G + [r_i]*ea_pk;
-        // Both coordinates of C1_i and C2_i are constrained to the
-        // witnessed enc_share cells. Implemented by the shared
-        // circuit::elgamal::prove_elgamal_encryptions gadget.
-        // ---------------------------------------------------------------
-        {
-            let r_cells: [_; 16] = (0..16usize)
-                .map(|i| {
-                    let column = if i < ELGAMAL_TRACK_SPLIT {
-                        config.elgamal_advices[0]
-                    } else {
-                        config.elgamal_advices_b[0]
-                    };
-                    assign_free_advice(
-                        layouter.namespace(|| format!("witness r[{i}]")),
-                        column,
-                        self.share_randomness[i],
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .try_into()
-                .expect("always 16 elements");
-
-            prove_elgamal_encryptions(
-                config.elgamal_ecc_chip(),
-                config.nonzero,
-                &config.spend_auth_g_fixed_base_30,
-                layouter.namespace(|| "cond11 El Gamal first track"),
-                "cond11a",
-                0..ELGAMAL_TRACK_SPLIT,
-                self.ea_pk,
-                EaPkInstanceLoc {
-                    instance: config.primary,
-                    x_row: EA_PK_X_PUBLIC_OFFSET,
-                    y_row: EA_PK_Y_PUBLIC_OFFSET,
-                },
-                share_cells.clone(),
-                r_cells.clone(),
-                enc_c1_cond11.clone(),
-                enc_c2_cond11.clone(),
-                enc_c1_y_cond11.clone(),
-                enc_c2_y_cond11.clone(),
-            )?;
-            prove_elgamal_encryptions(
-                config.elgamal_ecc_chip_b(),
-                config.nonzero_b,
-                &config.spend_auth_g_fixed_base_30_b,
-                layouter.namespace(|| "cond11 El Gamal second track"),
-                "cond11b",
-                ELGAMAL_TRACK_SPLIT..16,
-                self.ea_pk,
-                EaPkInstanceLoc {
-                    instance: config.primary,
-                    x_row: EA_PK_X_PUBLIC_OFFSET,
-                    y_row: EA_PK_Y_PUBLIC_OFFSET,
-                },
-                share_cells,
-                r_cells,
-                enc_c1_cond11,
-                enc_c2_cond11,
-                enc_c1_y_cond11,
-                enc_c2_y_cond11,
-            )?;
-        }
+        let shares_hash = conditions_10_11(&mut layouter, share_cells)?;
 
         // ---------------------------------------------------------------
         // Condition 12: Vote Commitment Integrity.

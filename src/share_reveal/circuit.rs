@@ -206,9 +206,9 @@ pub fn share_nullifier_hash(
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Public input column (9 field elements).
-    primary: Column<InstanceColumn>,
+    pub(crate) primary: Column<InstanceColumn>,
     /// 9 advice columns for private witness data.
-    advices: [Column<Advice>; 9],
+    pub(crate) advices: [Column<Advice>; 9],
     /// Poseidon hash chip configuration.
     poseidon_config: PoseidonConfig<pallas::Base, 3, 2>,
     /// Independent Poseidon configurations used by scheduled Merkle levels.
@@ -234,7 +234,7 @@ pub struct Config {
 
 impl Config {
     /// Constructs a Poseidon chip from this configuration.
-    fn poseidon_chip(&self) -> PoseidonChip<pallas::Base, 3, 2> {
+    pub(crate) fn poseidon_chip(&self) -> PoseidonChip<pallas::Base, 3, 2> {
         PoseidonChip::construct(self.poseidon_config.clone())
     }
 
@@ -265,9 +265,9 @@ impl Config {
 pub struct Circuit {
     // === Condition 1: VC Membership ===
     /// Merkle authentication path (sibling hashes at each tree level).
-    pub(super) vote_comm_tree_path: Value<[pallas::Base; VOTE_COMM_TREE_DEPTH]>,
+    pub(crate) vote_comm_tree_path: Value<[pallas::Base; VOTE_COMM_TREE_DEPTH]>,
     /// Leaf position in the vote commitment tree.
-    pub(super) vote_comm_tree_position: Value<u32>,
+    pub(crate) vote_comm_tree_position: Value<u32>,
 
     // === Condition 3: Shares Hash Integrity ===
     /// Pre-computed per-share Poseidon commitments (private witnesses).
@@ -277,7 +277,7 @@ pub struct Circuit {
     /// y-coordinates that defend against ciphertext sign-malleability.
     /// Transitively bound to the public tree root via
     /// `shares_hash → vote_commitment → Merkle path`.
-    pub(super) share_comms: [Value<pallas::Base>; 16],
+    pub(crate) share_comms: [Value<pallas::Base>; 16],
 
     // === Condition 4: Primary Share Binding ===
     /// Blind factor for the revealed share. The synthesize body
@@ -287,15 +287,15 @@ pub struct Circuit {
     /// `share_comms[share_index]`; the y-coordinates are the
     /// sign-malleability defense and the gadget is the single source of
     /// truth for the preimage shape.
-    pub(super) primary_blind: Value<pallas::Base>,
+    pub(crate) primary_blind: Value<pallas::Base>,
 
     // === Share selection ===
     /// Which of the 16 shares is being revealed (0..15).
-    pub(super) share_index: Value<pallas::Base>,
+    pub(crate) share_index: Value<pallas::Base>,
 
     // === Condition 5: Share Nullifier Integrity ===
     /// The vote commitment leaf value (links conditions 1, 2, and 5).
-    pub(super) vote_commitment: Value<pallas::Base>,
+    pub(crate) vote_commitment: Value<pallas::Base>,
 }
 
 impl Default for Circuit {
@@ -491,11 +491,134 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         }
     }
 
-    #[allow(non_snake_case)]
     fn synthesize(
         &self,
         config: Self::Config,
-        mut layouter: impl Layouter<pallas::Base>,
+        layouter: impl Layouter<pallas::Base>,
+    ) -> Result<(), plonk::Error> {
+        let rows = RevealRows {
+            share_nullifier: SHARE_NULLIFIER_PUBLIC_OFFSET,
+            proposal_id: PROPOSAL_ID_PUBLIC_OFFSET,
+            vote_decision: VOTE_DECISION_PUBLIC_OFFSET,
+            vote_comm_tree_root: VOTE_COMM_TREE_ROOT_PUBLIC_OFFSET,
+            voting_round_id: VOTING_ROUND_ID_PUBLIC_OFFSET,
+        };
+        self.synthesize_with(&config, layouter, &rows, |layouter, primary_blind| {
+            // ---------------------------------------------------------------
+            // Condition 4: Primary Share Binding.
+            //
+            // The ciphertext coordinates are caller-supplied public inputs. ZKP #2
+            // publishes only the aggregate vote_commitment, not per-share
+            // ciphertext coordinates, so this is a transitive hash binding rather
+            // than a direct comparison against vote-proof public inputs.
+            //
+            // Proves that the ciphertext coordinates of the *revealed* share
+            // correspond to the share commitment at the declared
+            // `share_index`, by recomputing the commitment and matching it
+            // against the muxed-out `share_comms[share_index]`:
+            //   derived_comm = Poseidon(primary_blind, enc_c1_x, enc_c2_x,
+            //                          enc_c1_y, enc_c2_y)
+            //   share_comms[share_index] == derived_comm
+            //
+            // Defense-by-rejection: an adversary that has seen the on-chain
+            // ciphertexts but does not hold the blind cannot claim the wrong share
+            // is the revealed one. The recomputed commitment must match the muxed
+            // `share_comms[share_index]`; otherwise condition 4 rejects. The
+            // load-bearing assumption is Poseidon preimage resistance for the
+            // share-commitment hash shape owned by `crate::shares_hash`.
+            // ---------------------------------------------------------------
+
+            let enc_c1_x = layouter.assign_region(
+                || "copy enc_share_c1_x from instance",
+                |mut region| {
+                    region.assign_advice_from_instance(
+                        || "enc_c1_x",
+                        config.primary,
+                        ENC_SHARE_C1_X_PUBLIC_OFFSET,
+                        config.advices[0],
+                        0,
+                    )
+                },
+            )?;
+
+            let enc_c2_x = layouter.assign_region(
+                || "copy enc_share_c2_x from instance",
+                |mut region| {
+                    region.assign_advice_from_instance(
+                        || "enc_c2_x",
+                        config.primary,
+                        ENC_SHARE_C2_X_PUBLIC_OFFSET,
+                        config.advices[0],
+                        0,
+                    )
+                },
+            )?;
+
+            let enc_c1_y = layouter.assign_region(
+                || "copy enc_share_c1_y from instance",
+                |mut region| {
+                    region.assign_advice_from_instance(
+                        || "enc_c1_y",
+                        config.primary,
+                        ENC_SHARE_C1_Y_PUBLIC_OFFSET,
+                        config.advices[0],
+                        0,
+                    )
+                },
+            )?;
+
+            let enc_c2_y = layouter.assign_region(
+                || "copy enc_share_c2_y from instance",
+                |mut region| {
+                    region.assign_advice_from_instance(
+                        || "enc_c2_y",
+                        config.primary,
+                        ENC_SHARE_C2_Y_PUBLIC_OFFSET,
+                        config.advices[0],
+                        0,
+                    )
+                },
+            )?;
+
+            hash_share_commitment_in_circuit(
+                config.poseidon_chip(),
+                layouter.namespace(|| "cond4: Poseidon(blind, c1_x, c2_x, c1_y, c2_y)"),
+                primary_blind,
+                enc_c1_x,
+                enc_c2_x,
+                enc_c1_y,
+                enc_c2_y,
+                0,
+            )
+        })
+    }
+}
+
+/// Instance rows of the public inputs that ZKP3 and ZKP3' share.
+pub(crate) struct RevealRows {
+    pub(crate) share_nullifier: usize,
+    pub(crate) proposal_id: usize,
+    pub(crate) vote_decision: usize,
+    pub(crate) vote_comm_tree_root: usize,
+    pub(crate) voting_round_id: usize,
+}
+
+impl Circuit {
+    /// Synthesizes every condition but the revealed share's commitment, which
+    /// ZKP3 and ZKP3' share. `share_commitment` derives that commitment from
+    /// the primary blind cell; it must equal `share_comms[share_index]`. The
+    /// region order is part of each circuit's verifying key.
+    #[allow(non_snake_case)]
+    pub(crate) fn synthesize_with<L: Layouter<pallas::Base>>(
+        &self,
+        config: &Config,
+        mut layouter: L,
+        rows: &RevealRows,
+        share_commitment: impl FnOnce(
+            &mut L,
+            AssignedCell<pallas::Base, pallas::Base>,
+        )
+            -> Result<AssignedCell<pallas::Base, pallas::Base>, plonk::Error>,
     ) -> Result<(), plonk::Error> {
         // ---------------------------------------------------------------
         // Witness private inputs.
@@ -532,7 +655,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 region.assign_advice_from_instance(
                     || "proposal_id",
                     config.primary,
-                    PROPOSAL_ID_PUBLIC_OFFSET,
+                    rows.proposal_id,
                     config.advices[0],
                     0,
                 )
@@ -545,7 +668,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 region.assign_advice_from_instance(
                     || "vote_decision",
                     config.primary,
-                    VOTE_DECISION_PUBLIC_OFFSET,
+                    rows.vote_decision,
                     config.advices[0],
                     0,
                 )
@@ -560,7 +683,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 region.assign_advice_from_instance(
                     || "voting_round_id",
                     config.primary,
-                    VOTING_ROUND_ID_PUBLIC_OFFSET,
+                    rows.voting_round_id,
                     config.advices[0],
                     0,
                 )
@@ -607,92 +730,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         )?;
         let shares_hash_cond2 = shares_hash.clone();
 
-        // ---------------------------------------------------------------
-        // Condition 4: Primary Share Binding.
-        //
-        // The ciphertext coordinates are caller-supplied public inputs. ZKP #2
-        // publishes only the aggregate vote_commitment, not per-share
-        // ciphertext coordinates, so this is a transitive hash binding rather
-        // than a direct comparison against vote-proof public inputs.
-        //
-        // Proves that the ciphertext coordinates of the *revealed* share
-        // correspond to the share commitment at the declared
-        // `share_index`, by recomputing the commitment and matching it
-        // against the muxed-out `share_comms[share_index]`:
-        //   derived_comm = Poseidon(primary_blind, enc_c1_x, enc_c2_x,
-        //                          enc_c1_y, enc_c2_y)
-        //   share_comms[share_index] == derived_comm
-        //
-        // Defense-by-rejection: an adversary that has seen the on-chain
-        // ciphertexts but does not hold the blind cannot claim the wrong share
-        // is the revealed one. The recomputed commitment must match the muxed
-        // `share_comms[share_index]`; otherwise condition 4 rejects. The
-        // load-bearing assumption is Poseidon preimage resistance for the
-        // share-commitment hash shape owned by `crate::shares_hash`.
-        // ---------------------------------------------------------------
-
-        let enc_c1_x = layouter.assign_region(
-            || "copy enc_share_c1_x from instance",
-            |mut region| {
-                region.assign_advice_from_instance(
-                    || "enc_c1_x",
-                    config.primary,
-                    ENC_SHARE_C1_X_PUBLIC_OFFSET,
-                    config.advices[0],
-                    0,
-                )
-            },
-        )?;
-
-        let enc_c2_x = layouter.assign_region(
-            || "copy enc_share_c2_x from instance",
-            |mut region| {
-                region.assign_advice_from_instance(
-                    || "enc_c2_x",
-                    config.primary,
-                    ENC_SHARE_C2_X_PUBLIC_OFFSET,
-                    config.advices[0],
-                    0,
-                )
-            },
-        )?;
-
-        let enc_c1_y = layouter.assign_region(
-            || "copy enc_share_c1_y from instance",
-            |mut region| {
-                region.assign_advice_from_instance(
-                    || "enc_c1_y",
-                    config.primary,
-                    ENC_SHARE_C1_Y_PUBLIC_OFFSET,
-                    config.advices[0],
-                    0,
-                )
-            },
-        )?;
-
-        let enc_c2_y = layouter.assign_region(
-            || "copy enc_share_c2_y from instance",
-            |mut region| {
-                region.assign_advice_from_instance(
-                    || "enc_c2_y",
-                    config.primary,
-                    ENC_SHARE_C2_Y_PUBLIC_OFFSET,
-                    config.advices[0],
-                    0,
-                )
-            },
-        )?;
-
-        let derived_comm = hash_share_commitment_in_circuit(
-            config.poseidon_chip(),
-            layouter.namespace(|| "cond4: Poseidon(blind, c1_x, c2_x, c1_y, c2_y)"),
-            primary_blind,
-            enc_c1_x,
-            enc_c2_x,
-            enc_c1_y,
-            enc_c2_y,
-            0,
-        )?;
+        let derived_comm = share_commitment(&mut layouter, primary_blind)?;
 
         // Mux share_comms by share_index → selected_comm.
         //
@@ -839,11 +877,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             )?;
 
             // Bind the computed Merkle root to the public input.
-            layouter.constrain_instance(
-                root.cell(),
-                config.primary,
-                VOTE_COMM_TREE_ROOT_PUBLIC_OFFSET,
-            )?;
+            layouter.constrain_instance(root.cell(), config.primary, rows.vote_comm_tree_root)?;
         }
 
         // ---------------------------------------------------------------
@@ -897,7 +931,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             layouter.constrain_instance(
                 share_nullifier.cell(),
                 config.primary,
-                SHARE_NULLIFIER_PUBLIC_OFFSET,
+                rows.share_nullifier,
             )?;
         }
 
