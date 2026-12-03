@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Suite 1 (P-521 share encryption behind Pallas commitments): `suite1`
+  encodings and bridge proof, ZKP2' in `vote_proof_suite1` and ZKP3' in
+  `share_reveal_suite1`. Suite 0 circuits, keys and APIs are unchanged.
+
 ## v0.15.0
 
 ### Changed
