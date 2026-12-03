@@ -568,7 +568,7 @@ fn derive_share_randomness(
 }
 
 /// Derive deterministic blind factor `blind_i` for a share commitment.
-fn derive_share_blind(
+pub(crate) fn derive_share_blind(
     sk: &SpendingKey,
     round_id: pallas::Base,
     proposal_id: u64,
@@ -704,13 +704,227 @@ pub fn build_vote_proof_from_delegation(
     proposal_authority_old_u64: u64,
     single_share: bool,
 ) -> Result<VoteProofBundle, VoteProofBuildError> {
-    let proposal_authority_new_u64 =
-        next_proposal_authority(proposal_authority_old_u64, proposal_id)?;
+    next_proposal_authority(proposal_authority_old_u64, proposal_id)?;
 
     let ea_pk_coords =
         pallas_coordinates(ea_pk).ok_or(VoteProofBuildError::InvalidElectionPublicKey)?;
     let ea_pk_x = *ea_pk_coords.x();
     let ea_pk_y = *ea_pk_coords.y();
+
+    let PreparedVote {
+        vsk,
+        vsk_nk,
+        rivk_v,
+        vpk_g_d: vpk_g_d_affine,
+        vpk_pk_d: vpk_pk_d_affine,
+        num_ballots: num_ballots_base,
+        proposal_authority_old,
+        one_shifted,
+        vote_authority_note_old,
+        vote_authority_note_new,
+        van_nullifier,
+        shares: shares_u64,
+    } = prepare_vote(
+        sk,
+        address_index,
+        total_note_value,
+        van_comm_rand,
+        voting_round_id,
+        proposal_id,
+        proposal_authority_old_u64,
+        single_share,
+    )?;
+
+    let shares_base: [pallas::Base; 16] =
+        core::array::from_fn(|i| pallas::Base::from(shares_u64[i]));
+
+    // ---- El Gamal encryption of shares ----
+    //
+    // Encrypts each share and captures both point coordinates for circuit
+    // constraints plus the full compressed point bytes for reveal-share payloads.
+
+    let g = spend_auth_g_affine();
+    let mut enc_c1_x = [pallas::Base::zero(); 16];
+    let mut enc_c2_x = [pallas::Base::zero(); 16];
+    let mut enc_c1_y = [pallas::Base::zero(); 16];
+    let mut enc_c2_y = [pallas::Base::zero(); 16];
+    let mut share_randomness = [pallas::Base::zero(); 16];
+    let mut enc_share_outputs: [EncryptedShareOutput; 16] =
+        core::array::from_fn(|i| EncryptedShareOutput {
+            c1: [0u8; 32],
+            c2: [0u8; 32],
+            share_index: i as u32,
+            plaintext_value: shares_u64[i],
+            randomness: [0u8; 32],
+        });
+
+    for i in 0..16 {
+        let r = derive_share_randomness(
+            sk,
+            voting_round_id,
+            proposal_id,
+            vote_authority_note_old,
+            i as u8,
+            single_share,
+        );
+        share_randomness[i] = r;
+        let r_scalar =
+            base_to_scalar(r).expect("derive_share_randomness guarantees nonzero scalar-range");
+        let v_scalar = base_to_scalar(shares_base[i]).expect("share value in range");
+
+        let c1_point = (g * r_scalar).to_affine();
+        let c2_point = (g * v_scalar + ea_pk * r_scalar).to_affine();
+
+        let c1_coords = encrypted_share_coordinates(c1_point, i, "c1")?;
+        let c2_coords = encrypted_share_coordinates(c2_point, i, "c2")?;
+
+        enc_c1_x[i] = *c1_coords.x();
+        enc_c2_x[i] = *c2_coords.x();
+        enc_c1_y[i] = *c1_coords.y();
+        enc_c2_y[i] = *c2_coords.y();
+
+        enc_share_outputs[i].c1 = c1_point.to_bytes();
+        enc_share_outputs[i].c2 = c2_point.to_bytes();
+        enc_share_outputs[i].randomness = r.to_repr();
+    }
+
+    let share_blinds: [pallas::Base; 16] = core::array::from_fn(|i| {
+        derive_share_blind(
+            sk,
+            voting_round_id,
+            proposal_id,
+            vote_authority_note_old,
+            i as u8,
+        )
+    });
+    let share_comms: [pallas::Base; 16] = core::array::from_fn(|i| {
+        share_commitment(
+            share_blinds[i],
+            enc_c1_x[i],
+            enc_c2_x[i],
+            enc_c1_y[i],
+            enc_c2_y[i],
+        )
+    });
+    let shares_hash_val = shares_hash(share_blinds, enc_c1_x, enc_c2_x, enc_c1_y, enc_c2_y);
+
+    // ---- Condition 4: r_vpk = ak + [alpha_v] * G = [vsk + alpha_v] * G ----
+    // alpha_v is now provided by the caller so they can sign with rsk_v.
+    let r_vpk = randomized_voting_key(vsk, alpha_v)?;
+    let r_vpk_coords = pallas_coordinates(r_vpk).expect("checked non-identity");
+    let r_vpk_x = *r_vpk_coords.x();
+    let r_vpk_y = *r_vpk_coords.y();
+    let r_vpk_bytes: [u8; 32] = r_vpk.to_bytes();
+
+    // ---- Vote commitment ----
+
+    let proposal_id_base = pallas::Base::from(proposal_id);
+    let vote_decision_base = pallas::Base::from(vote_decision);
+    let vote_commitment = vote_commitment_hash(
+        voting_round_id,
+        shares_hash_val,
+        proposal_id_base,
+        vote_decision_base,
+    );
+
+    // ---- Vote commitment tree root (from auth path) ----
+    // Recompute the root from the leaf + auth path to set as public input.
+
+    let vote_comm_tree_root = vote_comm_tree_root(
+        vote_authority_note_old,
+        &vote_comm_tree_path,
+        vote_comm_tree_position,
+    );
+
+    // ---- Build circuit ----
+
+    let mut circuit = Circuit::with_van_witnesses(
+        Value::known(vote_comm_tree_path),
+        Value::known(vote_comm_tree_position),
+        Value::known(vpk_g_d_affine),
+        Value::known(vpk_pk_d_affine),
+        Value::known(num_ballots_base),
+        Value::known(proposal_authority_old),
+        Value::known(van_comm_rand),
+        Value::known(vote_authority_note_old),
+        Value::known(vsk),
+        Value::known(rivk_v),
+        Value::known(vsk_nk),
+        Value::known(alpha_v),
+    );
+    circuit.one_shifted = Value::known(one_shifted);
+    circuit.shares = shares_base.map(Value::known);
+    circuit.enc_share_c1_x = enc_c1_x.map(Value::known);
+    circuit.enc_share_c2_x = enc_c2_x.map(Value::known);
+    circuit.enc_share_c1_y = enc_c1_y.map(Value::known);
+    circuit.enc_share_c2_y = enc_c2_y.map(Value::known);
+    circuit.share_blinds = share_blinds.map(Value::known);
+    circuit.share_randomness = share_randomness.map(Value::known);
+    circuit.ea_pk = Value::known(ea_pk);
+    circuit.vote_decision = Value::known(vote_decision_base);
+
+    // ---- Build instance (public inputs) ----
+
+    let anchor_height_base = pallas::Base::from(u64::from(anchor_height));
+    let instance = Instance::from_parts(
+        van_nullifier,
+        r_vpk_x,
+        r_vpk_y,
+        vote_authority_note_new,
+        vote_commitment,
+        vote_comm_tree_root,
+        anchor_height_base,
+        proposal_id_base,
+        voting_round_id,
+        ea_pk_x,
+        ea_pk_y,
+    );
+
+    // ---- Generate proof ----
+
+    let proof = create_vote_proof(circuit, &instance)?;
+
+    Ok(VoteProofBundle {
+        proof,
+        instance,
+        r_vpk_bytes,
+        encrypted_shares: enc_share_outputs,
+        shares_hash: shares_hash_val,
+        share_blinds,
+        share_comms,
+    })
+}
+
+/// Values every vote proof derives before it encrypts its shares.
+pub(crate) struct PreparedVote {
+    pub(crate) vsk: pallas::Scalar,
+    pub(crate) vsk_nk: pallas::Base,
+    pub(crate) rivk_v: pallas::Scalar,
+    pub(crate) vpk_g_d: pallas::Affine,
+    pub(crate) vpk_pk_d: pallas::Affine,
+    pub(crate) num_ballots: pallas::Base,
+    pub(crate) proposal_authority_old: pallas::Base,
+    pub(crate) one_shifted: pallas::Base,
+    pub(crate) vote_authority_note_old: pallas::Base,
+    pub(crate) vote_authority_note_new: pallas::Base,
+    pub(crate) van_nullifier: pallas::Base,
+    /// The 16 share values, each below `2^30`, summing to `num_ballots`.
+    pub(crate) shares: [u64; 16],
+}
+
+/// Derives the voting keys and checks their chain, then derives the VAN
+/// transition, the VAN nullifier and the share split shared by ZKP2 and ZKP2'.
+pub(crate) fn prepare_vote(
+    sk: &SpendingKey,
+    address_index: u32,
+    total_note_value: u64,
+    van_comm_rand: pallas::Base,
+    voting_round_id: pallas::Base,
+    proposal_id: u64,
+    proposal_authority_old_u64: u64,
+    single_share: bool,
+) -> Result<PreparedVote, VoteProofBuildError> {
+    next_proposal_authority(proposal_authority_old_u64, proposal_id)?;
 
     // ---- Key derivation (matches delegation's key hierarchy) ----
 
@@ -797,10 +1011,6 @@ pub fn build_vote_proof_from_delegation(
         proposal_id,
         proposal_authority_old_u64,
     )?;
-    debug_assert_eq!(
-        transition.proposal_authority_new,
-        proposal_authority_new_u64
-    );
     let vote_authority_note_old = transition.vote_authority_note_old;
 
     let van_nullifier = van_nullifier_hash(vsk_nk, voting_round_id, vote_authority_note_old);
@@ -846,174 +1056,50 @@ pub fn build_vote_proof_from_delegation(
         }
     }
 
-    let shares_base: [pallas::Base; 16] =
-        core::array::from_fn(|i| pallas::Base::from(shares_u64[i]));
-
-    // ---- El Gamal encryption of shares ----
-    //
-    // Encrypts each share and captures both point coordinates for circuit
-    // constraints plus the full compressed point bytes for reveal-share payloads.
-
-    let g = spend_auth_g_affine();
-    let mut enc_c1_x = [pallas::Base::zero(); 16];
-    let mut enc_c2_x = [pallas::Base::zero(); 16];
-    let mut enc_c1_y = [pallas::Base::zero(); 16];
-    let mut enc_c2_y = [pallas::Base::zero(); 16];
-    let mut share_randomness = [pallas::Base::zero(); 16];
-    let mut enc_share_outputs: [EncryptedShareOutput; 16] =
-        core::array::from_fn(|i| EncryptedShareOutput {
-            c1: [0u8; 32],
-            c2: [0u8; 32],
-            share_index: i as u32,
-            plaintext_value: shares_u64[i],
-            randomness: [0u8; 32],
-        });
-
-    for i in 0..16 {
-        let r = derive_share_randomness(
-            sk,
-            voting_round_id,
-            proposal_id,
-            vote_authority_note_old,
-            i as u8,
-            single_share,
-        );
-        share_randomness[i] = r;
-        let r_scalar =
-            base_to_scalar(r).expect("derive_share_randomness guarantees nonzero scalar-range");
-        let v_scalar = base_to_scalar(shares_base[i]).expect("share value in range");
-
-        let c1_point = (g * r_scalar).to_affine();
-        let c2_point = (g * v_scalar + ea_pk * r_scalar).to_affine();
-
-        let c1_coords = encrypted_share_coordinates(c1_point, i, "c1")?;
-        let c2_coords = encrypted_share_coordinates(c2_point, i, "c2")?;
-
-        enc_c1_x[i] = *c1_coords.x();
-        enc_c2_x[i] = *c2_coords.x();
-        enc_c1_y[i] = *c1_coords.y();
-        enc_c2_y[i] = *c2_coords.y();
-
-        enc_share_outputs[i].c1 = c1_point.to_bytes();
-        enc_share_outputs[i].c2 = c2_point.to_bytes();
-        enc_share_outputs[i].randomness = r.to_repr();
-    }
-
-    let share_blinds: [pallas::Base; 16] = core::array::from_fn(|i| {
-        derive_share_blind(
-            sk,
-            voting_round_id,
-            proposal_id,
-            vote_authority_note_old,
-            i as u8,
-        )
-    });
-    let share_comms: [pallas::Base; 16] = core::array::from_fn(|i| {
-        share_commitment(
-            share_blinds[i],
-            enc_c1_x[i],
-            enc_c2_x[i],
-            enc_c1_y[i],
-            enc_c2_y[i],
-        )
-    });
-    let shares_hash_val = shares_hash(share_blinds, enc_c1_x, enc_c2_x, enc_c1_y, enc_c2_y);
-
-    // ---- Condition 4: r_vpk = ak + [alpha_v] * G = [vsk + alpha_v] * G ----
-    // alpha_v is now provided by the caller so they can sign with rsk_v.
-    let r_vpk = (spend_auth_g_affine() * (vsk + alpha_v)).to_affine();
-    let r_vpk_coords =
-        pallas_coordinates(r_vpk).ok_or(VoteProofBuildError::InvalidRandomizedVotingPublicKey)?;
-    let r_vpk_x = *r_vpk_coords.x();
-    let r_vpk_y = *r_vpk_coords.y();
-    let r_vpk_bytes: [u8; 32] = r_vpk.to_bytes();
-
-    // ---- Vote commitment ----
-
-    let proposal_id_base = pallas::Base::from(proposal_id);
-    let vote_decision_base = pallas::Base::from(vote_decision);
-    let vote_commitment = vote_commitment_hash(
-        voting_round_id,
-        shares_hash_val,
-        proposal_id_base,
-        vote_decision_base,
-    );
-
-    // ---- Vote commitment tree root (from auth path) ----
-    // Recompute the root from the leaf + auth path to set as public input.
-
-    let vote_comm_tree_root = {
-        use crate::protocol_hash::poseidon_hash_2;
-
-        let mut current = vote_authority_note_old;
-        for level in 0..VOTE_COMM_TREE_DEPTH {
-            let sibling = vote_comm_tree_path[level];
-            if vote_comm_tree_position & (1 << level) == 0 {
-                current = poseidon_hash_2(current, sibling);
-            } else {
-                current = poseidon_hash_2(sibling, current);
-            }
-        }
-        current
-    };
-
-    // ---- Build circuit ----
-
-    let mut circuit = Circuit::with_van_witnesses(
-        Value::known(vote_comm_tree_path),
-        Value::known(vote_comm_tree_position),
-        Value::known(vpk_g_d_affine),
-        Value::known(vpk_pk_d_affine),
-        Value::known(num_ballots_base),
-        Value::known(proposal_authority_old),
-        Value::known(van_comm_rand),
-        Value::known(vote_authority_note_old),
-        Value::known(vsk),
-        Value::known(rivk_v),
-        Value::known(vsk_nk),
-        Value::known(alpha_v),
-    );
-    circuit.one_shifted = Value::known(one_shifted);
-    circuit.shares = shares_base.map(Value::known);
-    circuit.enc_share_c1_x = enc_c1_x.map(Value::known);
-    circuit.enc_share_c2_x = enc_c2_x.map(Value::known);
-    circuit.enc_share_c1_y = enc_c1_y.map(Value::known);
-    circuit.enc_share_c2_y = enc_c2_y.map(Value::known);
-    circuit.share_blinds = share_blinds.map(Value::known);
-    circuit.share_randomness = share_randomness.map(Value::known);
-    circuit.ea_pk = Value::known(ea_pk);
-    circuit.vote_decision = Value::known(vote_decision_base);
-
-    // ---- Build instance (public inputs) ----
-
-    let anchor_height_base = pallas::Base::from(u64::from(anchor_height));
-    let instance = Instance::from_parts(
-        van_nullifier,
-        r_vpk_x,
-        r_vpk_y,
+    Ok(PreparedVote {
+        vsk,
+        vsk_nk,
+        rivk_v,
+        vpk_g_d: vpk_g_d_affine,
+        vpk_pk_d: vpk_pk_d_affine,
+        num_ballots: num_ballots_base,
+        proposal_authority_old,
+        one_shifted,
+        vote_authority_note_old,
         vote_authority_note_new,
-        vote_commitment,
-        vote_comm_tree_root,
-        anchor_height_base,
-        proposal_id_base,
-        voting_round_id,
-        ea_pk_x,
-        ea_pk_y,
-    );
-
-    // ---- Generate proof ----
-
-    let proof = create_vote_proof(circuit, &instance)?;
-
-    Ok(VoteProofBundle {
-        proof,
-        instance,
-        r_vpk_bytes,
-        encrypted_shares: enc_share_outputs,
-        shares_hash: shares_hash_val,
-        share_blinds,
-        share_comms,
+        van_nullifier,
+        shares: shares_u64,
     })
+}
+
+/// Computes condition 4's `r_vpk = [vsk + alpha_v]SpendAuthG`, rejecting the identity.
+pub(crate) fn randomized_voting_key(
+    vsk: pallas::Scalar,
+    alpha_v: pallas::Scalar,
+) -> Result<pallas::Affine, VoteProofBuildError> {
+    let r_vpk = (spend_auth_g_affine() * (vsk + alpha_v)).to_affine();
+    pallas_coordinates(r_vpk).ok_or(VoteProofBuildError::InvalidRandomizedVotingPublicKey)?;
+    Ok(r_vpk)
+}
+
+/// Recomputes the vote commitment tree root from a leaf and its authentication path.
+pub(crate) fn vote_comm_tree_root(
+    leaf: pallas::Base,
+    path: &[pallas::Base; VOTE_COMM_TREE_DEPTH],
+    position: u32,
+) -> pallas::Base {
+    use crate::protocol_hash::poseidon_hash_2;
+
+    let mut current = leaf;
+    for level in 0..VOTE_COMM_TREE_DEPTH {
+        let sibling = path[level];
+        if position & (1 << level) == 0 {
+            current = poseidon_hash_2(current, sibling);
+        } else {
+            current = poseidon_hash_2(sibling, current);
+        }
+    }
+    current
 }
 
 #[cfg(test)]
