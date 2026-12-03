@@ -6,6 +6,8 @@
 mod bridge;
 mod encoding;
 mod share;
+#[cfg(test)]
+mod vector_tests;
 
 pub use bridge::{
     prove_bridge, verify_bridge, verify_bridge_bytes, BridgeError, BridgeStatement, BridgeWitness,

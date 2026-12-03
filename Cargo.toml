@@ -29,6 +29,9 @@ legacy-halo2-proofs = { package = "halo2_proofs", version = "0.3", features = ["
 
 [dev-dependencies]
 criterion = "0.8"
+# Suite 1 tests read the bridge oracle's JSON vectors.
+hex = "0.4"
+serde_json = "1"
 # Benches only: lets `benches/delegation.rs` drive the prover from a
 # deterministic RNG, so prepared and unprepared proving can be compared
 # byte for byte.
