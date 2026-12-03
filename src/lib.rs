@@ -30,3 +30,4 @@ pub mod delegation;
 pub mod share_reveal;
 pub mod suite1;
 pub mod vote_proof;
+pub mod vote_proof_suite1;
