@@ -146,6 +146,12 @@ cargo test
 cargo test --no-default-features --features lrz
 ```
 
+The suite 1 bridge vectors come from an independent Python oracle. Check that the committed file matches it:
+
+```bash
+python3 tools/bridge-oracle/oracle.py check test-vectors/suite1_bridge_v1.json
+```
+
 Long-running tests are explicitly ignored and can be run when circuit-level coverage is needed. Skip the row-budget and cost-breakdown diagnostics for a normal regression pass:
 
 ```bash
