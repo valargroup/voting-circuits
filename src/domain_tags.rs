@@ -41,6 +41,12 @@ pub const VOTE_PRF_DOMAIN_SHUFFLE: u8 = 0x02;
 pub const VOTE_PRF_DOMAIN_REMAINDER: u8 = 0x03;
 /// PRF domain for single-share vote-proof El Gamal encryption randomness.
 pub const VOTE_PRF_DOMAIN_ELGAMAL_SINGLE_SHARE: u8 = 0x04;
+/// PRF domain for the suite 1 Pallas commitment randomness `rho`.
+pub const VOTE_PRF_DOMAIN_RHO: u8 = 0x05;
+/// PRF domain for the low half of the suite 1 P-521 randomness `r`.
+pub const VOTE_PRF_DOMAIN_P521_R_LO: u8 = 0x06;
+/// PRF domain for the high half of the suite 1 P-521 randomness `r`.
+pub const VOTE_PRF_DOMAIN_P521_R_HI: u8 = 0x07;
 
 /// Encodes a short ASCII tag as a canonical Pallas base-field element.
 ///
@@ -118,6 +124,9 @@ mod tests {
         assert_eq!(VOTE_PRF_DOMAIN_SHUFFLE, 0x02);
         assert_eq!(VOTE_PRF_DOMAIN_REMAINDER, 0x03);
         assert_eq!(VOTE_PRF_DOMAIN_ELGAMAL_SINGLE_SHARE, 0x04);
+        assert_eq!(VOTE_PRF_DOMAIN_RHO, 0x05);
+        assert_eq!(VOTE_PRF_DOMAIN_P521_R_LO, 0x06);
+        assert_eq!(VOTE_PRF_DOMAIN_P521_R_HI, 0x07);
     }
 
     #[test]
@@ -148,6 +157,9 @@ mod tests {
             ("shuffle", VOTE_PRF_DOMAIN_SHUFFLE),
             ("remainder", VOTE_PRF_DOMAIN_REMAINDER),
             ("single-share elgamal", VOTE_PRF_DOMAIN_ELGAMAL_SINGLE_SHARE),
+            ("suite 1 rho", VOTE_PRF_DOMAIN_RHO),
+            ("suite 1 r low", VOTE_PRF_DOMAIN_P521_R_LO),
+            ("suite 1 r high", VOTE_PRF_DOMAIN_P521_R_HI),
         ];
 
         for (i, (left_name, left)) in domains.iter().enumerate() {

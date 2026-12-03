@@ -172,6 +172,7 @@ fn distribute_remainder(
             proposal_id,
             van_commitment,
             base_index.wrapping_add(i as u8),
+            &[],
         );
         let w = u32::from_le_bytes(hash[0..4].try_into().unwrap()) as u64 | 1;
         weights.push(w);
@@ -492,20 +493,24 @@ pub fn derive_vote_authority_transition(
 /// Core PRF: BLAKE2b-512 bound to the spending key with voting-specific
 /// personalization and domain-separated inputs.
 ///
-/// `PRF(sk, domain, round_id, proposal_id, van_commitment, share_index)`
-///   = BLAKE2b-512("ZcashVote_Expand", sk || domain || round_id || proposal_id_le64 || van_commitment || share_index_u8)
+/// `PRF(sk, domain, round_id, proposal_id, van_commitment, share_index, extra)`
+///   = BLAKE2b-512("ZcashVote_Expand", sk || domain || round_id || proposal_id_le64 || van_commitment || share_index_u8 || extra)
+///
+/// Suite 0 passes an empty `extra`, which leaves its outputs unchanged. Suite 1
+/// appends the layout described in `crate::suite1`.
 ///
 /// The `van_commitment` field binds the derivation to a specific VAN.
 /// Without it, a user with multiple VANs (from >5 notes in Phase 1)
 /// voting on the same proposal would derive identical El Gamal nonces,
 /// enabling a classic nonce-reuse attack on the ciphertexts.
-fn vote_share_prf(
+pub(crate) fn vote_share_prf(
     sk: &SpendingKey,
     domain: u8,
     round_id: pallas::Base,
     proposal_id: u64,
     van_commitment: pallas::Base,
     share_index: u8,
+    extra: &[u8],
 ) -> [u8; 64] {
     *blake2b_simd::Params::new()
         .hash_length(64)
@@ -517,6 +522,7 @@ fn vote_share_prf(
         .update(&proposal_id.to_le_bytes())
         .update(&van_commitment.to_repr())
         .update(&[share_index])
+        .update(extra)
         .finalize()
         .as_array()
 }
@@ -549,6 +555,7 @@ fn derive_share_randomness(
         proposal_id,
         van_commitment,
         share_index,
+        &[],
     );
     let r = pallas::Base::from_uniform_bytes(&hash);
     if bool::from(r.is_zero()) {
@@ -575,6 +582,7 @@ fn derive_share_blind(
         proposal_id,
         van_commitment,
         share_index,
+        &[],
     );
     pallas::Base::from_uniform_bytes(&hash)
 }
@@ -609,6 +617,7 @@ fn deterministic_shuffle(
         proposal_id,
         van_commitment,
         0,
+        &[],
     );
     for i in (1..NUM_SHARES).rev() {
         // Each iteration consumes the next 4-byte slice of the seed as a
@@ -1034,6 +1043,7 @@ mod tests {
             1,
             test_van(),
             0,
+            &[],
         );
 
         assert_eq!(

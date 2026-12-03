@@ -22,6 +22,7 @@ mod circuit;
 mod gadgets;
 mod prove;
 
+pub(crate) use builder::vote_share_prf;
 pub use builder::{
     build_vote_proof_from_delegation, derive_vote_authority_transition, EncryptedShareOutput,
     VoteAuthorityTransition, VoteProofBundle,
