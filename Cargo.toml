@@ -13,6 +13,8 @@ readme = "README.md"
 voting-crypto-deps = { path = "voting-crypto-deps", version = "=0.5.0", default-features = false }
 blake2b_simd = "1"
 lazy_static = "1"
+# Suite 1 encrypts vote shares on P-521 (see `docs/suite1.md`).
+p521 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 # zip_eq makes length-pairing fail loudly if fixed-size share arrays are ever generalized.
 itertools = "0.14.0"
 # Reference IMT implementation used by the opt-in integration tests to
