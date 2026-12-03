@@ -15,7 +15,7 @@ use voting_crypto_deps::halo2_proofs::{
 use voting_crypto_deps::pasta_curves::pallas;
 
 /// Computes the protocol Poseidon hash for a fixed number of field inputs.
-fn poseidon_hash<const N: usize>(inputs: [pallas::Base; N]) -> pallas::Base {
+pub(crate) fn poseidon_hash<const N: usize>(inputs: [pallas::Base; N]) -> pallas::Base {
     poseidon::Hash::<_, poseidon::P128Pow5T3, ConstantLength<N>, 3, 2>::init().hash(inputs)
 }
 

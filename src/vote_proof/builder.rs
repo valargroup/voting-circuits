@@ -280,6 +280,9 @@ pub enum VoteProofBuildError {
     InvalidShares(String),
     /// The election authority's public key is the identity point.
     InvalidElectionPublicKey,
+    /// The suite 1 round key is not a canonical non-identity SEC1
+    /// compressed P-521 point.
+    InvalidRoundKey,
     /// The randomized voting public key is the identity point.
     InvalidRandomizedVotingPublicKey,
     /// A derived El Gamal ciphertext point was the identity point.
@@ -316,6 +319,12 @@ impl core::fmt::Display for VoteProofBuildError {
             }
             VoteProofBuildError::InvalidElectionPublicKey => {
                 write!(f, "invalid election public key: identity point")
+            }
+            VoteProofBuildError::InvalidRoundKey => {
+                write!(
+                    f,
+                    "invalid round key: must be a canonical non-identity compressed P-521 point"
+                )
             }
             VoteProofBuildError::InvalidRandomizedVotingPublicKey => {
                 write!(f, "invalid randomized voting public key: identity point")

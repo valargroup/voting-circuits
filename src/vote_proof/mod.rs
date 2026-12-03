@@ -22,12 +22,16 @@ mod circuit;
 mod gadgets;
 mod prove;
 
-pub(crate) use builder::vote_share_prf;
 pub use builder::{
     build_vote_proof_from_delegation, derive_vote_authority_transition, EncryptedShareOutput,
-    VoteAuthorityTransition, VoteProofBundle,
+    VoteAuthorityTransition, VoteProofBuildError, VoteProofBundle,
+};
+pub(crate) use builder::{
+    derive_share_blind, prepare_vote, randomized_voting_key, vote_comm_tree_root, vote_share_prf,
+    PreparedVote,
 };
 pub use circuit::{Circuit, Instance, K};
+pub(crate) use circuit::{ELGAMAL_TRACK_SPLIT, PRIMARY_SHARES_HASH_COUNT};
 pub use prove::{
     prepare_vote_proof_proving, verify_vote_proof, vote_proof_cached_keys, vote_proof_params,
     vote_proof_proving_key, warm_vote_proof_keys,
