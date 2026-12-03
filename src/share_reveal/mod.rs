@@ -17,6 +17,7 @@ mod circuit;
 mod prove;
 
 pub use builder::{build_share_reveal, ShareRevealBundle};
+pub(crate) use circuit::RevealRows;
 pub use circuit::{domain_tag_share_spend, share_nullifier_hash, Circuit, Instance, K};
 pub use prove::{
     create_share_reveal_proof, prepare_share_reveal_proving, share_reveal_cached_keys,
