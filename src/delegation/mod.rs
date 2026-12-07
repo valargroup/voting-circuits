@@ -11,8 +11,17 @@ mod gadgets;
 mod imt;
 mod prove;
 
-/// Signed-note value used for hardware-wallet display.
-const KEYSTONE_NOTE_VALUE: u64 = 1;
+/// Value of the signed note TX1 spends.
+///
+/// One zatoshi more than [`HOTKEY_OUTPUT_NOTE_VALUE`], so TX1 keeps a value
+/// balance of 1 while its output is one a hardware wallet displays.
+const KEYSTONE_NOTE_VALUE: u64 = 2;
+
+/// Value of the note TX1 pays the voting hotkey.
+///
+/// Non-zero because hardware wallets hide zero-value outputs, and a TX1 with
+/// nothing to review cannot be signed.
+const HOTKEY_OUTPUT_NOTE_VALUE: u64 = 1;
 
 pub use builder::{
     build_delegation_bundle, synthetic_padding_note_parts, DelegationBuildError, DelegationBundle,

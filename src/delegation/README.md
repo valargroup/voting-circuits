@@ -121,9 +121,10 @@ so that:
    the wrapping Ironwood Action's ZIP-244 sighash. The voting protocol
    piggybacks on the shared Orchard protocol wallet UX surface rather than
    adding a new signing protocol.
-2. The wallet's UI renders `v_signed = 1` zatoshi for user approval. Zero-value
-   spends are not rendered, so the circuit requires that exact value (see
-   condition 1 below).
+2. The wallet's UI renders the spend (`v_signed = 2` zatoshi) and the hotkey
+   output (`v_new = 1` zatoshi) for user approval. Zero-value spends and
+   outputs are not rendered, so the circuit requires those exact values (see
+   conditions 1 and 6 below).
 3. The proof's public-input layout `(nf_signed, rk, cmx_new, ...)`
    matches what the wrapping Ironwood Action expects.
 
@@ -132,11 +133,11 @@ Merkle membership proof against the public `nc_root` anchor (gated by
 `v * (root - nc_root) = 0` so that `v = 0` padding slots can skip the
 check), the keystone branch witnesses **no Merkle path** and performs
 **no anchor check**. `cm_signed` is recomputed from the fixed value
-`v_signed = 1` and witnessed
+`v_signed = 2` and witnessed
 `(g_d_signed, pk_d_signed, rho_signed, psi_signed, rcm_signed)`, then constrained
 equal to a separately-witnessed `cm_signed` ECC point. This is a "the prover
 knows the opening" check, not a membership check.
-The voter does not own a 1-zatoshi keystone note that the proof spends.
+The voter does not own a 2-zatoshi keystone note that the proof spends.
 
 The keystone branch's in-circuit conditions therefore sort into three
 buckets, useful for auditing future refactors:
@@ -145,7 +146,7 @@ buckets, useful for auditing future refactors:
   consistent with the real-note slots' `ivk`); condition 4
   (`rk = [α]·SpendAuthG + ak`).
 - **Wallet-authorization binding (load-bearing as a chain).** Condition
-  1 requires `v_signed = 1`, ensuring the wallet renders the spend.
+  1 requires `v_signed = 2`, ensuring the wallet renders the spend.
   Condition 3 (`rho_signed = Poseidon(cmx_1..5, van_comm, vote_round_id)`) and
   condition 2 (`nf_signed = DeriveNullifier(nk, rho_signed, psi_signed, cm_signed)`,
   exposed as a public input). Together with the verifier-enforced
@@ -157,7 +158,7 @@ buckets, useful for auditing future refactors:
   signed note's diversified address and commitment shape, while condition 6
   derives `cmx_new` from the synthetic output note. The
   `v_signed -> cm_signed -> nf_signed` portion of condition 1 is load-bearing
-  for the one-zatoshi authorization guarantee and must not be dropped as
+  for the fixed-value authorization guarantee and must not be dropped as
   mimicry. The remaining structural details preserve the wrapping Action's
   standard Ironwood public-input layout.
 
@@ -166,7 +167,7 @@ buckets, useful for auditing future refactors:
 Purpose: ensure that the signed note commitment is correctly constructed. Establishes the binding link between spending authority, nullifier key, and the note itself.
 
 ```
-v_signed = 1
+v_signed = 2
 NoteCommit_rcm_signed(repr(g_d_signed), repr(pk_d_signed), v_signed, rho_signed, psi_signed) = cm_signed
 ```
 
@@ -174,11 +175,11 @@ Where:
 - **rcm_signed**: the note commitment randomness (trapdoor). A scalar derived from the note's `rseed` and `rho`. Blinds the commitment.
 - **repr(g_d_signed)**: the diversified base point from the recipient's payment address.
 - **repr(pk_d_signed)**: the diversified transmission key.
-- **v_signed**: the keystone note value. The circuit requires exactly 1
-  zatoshi. Hardware wallets such as Keystone do not render zero-value spends,
-  so this constraint ensures the spend is surfaced for user approval. Contrast
-  condition 6, which uses value 0 for the *output* (change) note; the asymmetry
-  is intentional.
+- **v_signed**: the keystone note value. The circuit requires exactly 2
+  zatoshi. Hardware wallets do not render zero-value spends, so a fixed
+  non-zero value ensures the spend is surfaced for user approval. It is one
+  zatoshi more than the output note of condition 6, so the wrapping Action
+  keeps a value balance of 1.
 - **rho_signed**: the nullifier of the note that was spent to create this note. Bound by condition 3.
 - **psi_signed**: pseudorandom field element from `rseed` and `rho`.
 - **cm_signed**: the witnessed note commitment. The circuit recomputes NoteCommit and enforces strict equality.
@@ -289,7 +290,7 @@ Where:
 Purpose: prove the output note's commitment is correctly constructed, with its `rho` chained from the signed note's nullifier. Creates a cryptographic link between spending the signed note and creating the output note.
 
 ```
-ExtractP(NoteCommit_rcm_new(repr(g_d_new), repr(pk_d_new), 0, rho_new, psi_new)) in {cmx_new, bottom}
+ExtractP(NoteCommit_rcm_new(repr(g_d_new), repr(pk_d_new), 1, rho_new, psi_new)) in {cmx_new, bottom}
 where rho_new = nf_signed mod q_P
 ```
 
@@ -297,7 +298,7 @@ Where:
 - **rcm_new**: the output note commitment trapdoor.
 - **repr(g_d_new)**: the diversified base point from the output note recipient's address.
 - **repr(pk_d_new)**: the diversified transmission key from the output note recipient's address.
-- **0**: the note value is hardcoded to zero.
+- **1**: the note value is fixed at 1 zatoshi through a fixed column. It is not zero because hardware wallets hide zero-value outputs: Ledger's Zcash app treats them as dummies from version 3.11.1 and refuses an Action with no displayed output.
 - **rho_new**: set to `nf_signed` — the nullifier derived in condition 2. Enforced in-circuit by reusing the same cell.
 - **psi_new**: pseudorandom field element derived from `rseed_new` and `rho_new`.
 - **cmx_new**: the public input. `ExtractP` extracts the x-coordinate of the commitment point.

@@ -35,7 +35,7 @@ use super::{
         NoteSlotWitness,
     },
     imt::{derive_nullifier_domain, gov_null_hash, ImtProofData, ImtProvider},
-    KEYSTONE_NOTE_VALUE,
+    HOTKEY_OUTPUT_NOTE_VALUE, KEYSTONE_NOTE_VALUE,
 };
 use crate::{
     gadgets::elgamal::base_to_scalar, params::BALLOT_DIVISOR, protocol_hash::poseidon_hash_2,
@@ -901,7 +901,7 @@ pub fn build_delegation_bundle(
             .ok_or(DelegationBuildError::InvalidPrecomputedRseed { location })?;
         Note::from_parts(
             output_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(HOTKEY_OUTPUT_NOTE_VALUE),
             output_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -911,7 +911,7 @@ pub fn build_delegation_bundle(
     } else {
         voting_crypto_deps::new_note(
             output_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(HOTKEY_OUTPUT_NOTE_VALUE),
             output_rho,
             DELEGATION_NOTE_VERSION,
             &mut *rng,
@@ -2235,7 +2235,7 @@ mod tests {
         let rseed_output = random_seed_for_rho(&output_rho, &mut rng);
         let expected_output_note = Note::from_parts(
             output_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(HOTKEY_OUTPUT_NOTE_VALUE),
             output_rho,
             rseed_output,
             DELEGATION_NOTE_VERSION,

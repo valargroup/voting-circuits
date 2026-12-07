@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking, new delegation verifying key.** The delegation statement now
+  fixes the signed note at 2 zatoshi (was 1) and the hotkey output note at
+  1 zatoshi (was 0). The wrapping Action keeps a value balance of 1, so its
+  signature digest and effects encoding are unchanged. Hardware wallets that
+  hide zero-value outputs, such as Ledger's Zcash app from 3.11.1, can now
+  review the delegation.
+- The output note value is loaded through a fixed column. It was a free
+  witness before, so the statement did not enforce the documented zero.
+- Proofs for the previous statement do not verify under the new key, and
+  proofs for this one do not verify under the previous key. Provers and
+  verifiers must move together.
+
 ## v0.15.0
 
 ### Changed

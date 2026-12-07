@@ -81,7 +81,7 @@ use super::{
         mul_chip::{MulChip, MulConfig, MulInstruction},
     },
     imt::{gov_auth_domain_tag, IMT_DEPTH},
-    KEYSTONE_NOTE_VALUE,
+    HOTKEY_OUTPUT_NOTE_VALUE, KEYSTONE_NOTE_VALUE,
 };
 use crate::{
     gadgets::{address_ownership::prove_address_ownership, van_integrity},
@@ -964,7 +964,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // Condition 1: Signed note commitment integrity.
         // NoteCommit_rcm_signed(g_d_signed, pk_d_signed, v_signed,
         //                       rho_signed, psi_signed) = cm_signed,
-        // where v_signed = 1.
+        // where v_signed = 2.
         // ---------------------------------------------------------------
 
         // signed note commitment integrity.
@@ -999,7 +999,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             // protocol constant through a fixed column so an adversarial prover
             // cannot substitute another value.
             let v_signed = layouter.assign_region(
-                || "v_signed = 1",
+                || "v_signed = 2",
                 |mut region| {
                     region.assign_advice_from_constant(
                         || "v_signed",
@@ -1277,19 +1277,25 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 self.rcm_new.as_ref().copied(),
             )?;
 
-            // The output note's value is always 0.
-            // Zero is enforced transitively: v_new feeds into NoteCommit -> cm_new,
-            // whose x-coordinate is constrained to the CMX_NEW_PUBLIC_OFFSET public input.
-            // Any non-zero value would produce a different cmx, breaking the proof.
-            let v_new = assign_free_advice(
-                layouter.namespace(|| "v_new = 0"),
-                config.advices[0],
-                Value::known(voting_crypto_deps::note_value_witness(NoteValue::ZERO)),
+            // The output note's value is always 1. Like v_signed, it is loaded
+            // through a fixed column so the prover cannot substitute another value.
+            let v_new = layouter.assign_region(
+                || "v_new = 1",
+                |mut region| {
+                    region.assign_advice_from_constant(
+                        || "v_new",
+                        config.advices[0],
+                        0,
+                        voting_crypto_deps::note_value_witness(NoteValue::from_raw(
+                            HOTKEY_OUTPUT_NOTE_VALUE,
+                        )),
+                    )
+                },
             )?;
 
             // Compute NoteCommit for the output note using the second chip pair.
             let cm_new = note_commit(
-                layouter.namespace(|| "NoteCommit_rcm_new(g_d_new, pk_d_new, 0, rho_new, psi_new)"),
+                layouter.namespace(|| "NoteCommit_rcm_new(g_d_new, pk_d_new, 1, rho_new, psi_new)"),
                 config.sinsemilla_chip_2(),
                 config.ecc_chip(),
                 config.note_commit_chip_new(),
@@ -2218,7 +2224,7 @@ mod tests {
         // Create output note with rho = nf_signed.
         let output_note = voting_crypto_deps::new_note(
             output_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(HOTKEY_OUTPUT_NOTE_VALUE),
             voting_crypto_deps::rho_from_nullifier(nf_signed),
             NoteVersion::V3,
             &mut rng,
@@ -2302,12 +2308,22 @@ mod tests {
         assert_rejects(prover);
     }
 
-    /// The proof relation requires exactly one zatoshi, not merely a nonzero
-    /// value.
+    /// The proof relation requires exactly two zatoshi, not merely a nonzero
+    /// value: the 1-zatoshi signed note of the earlier statement is rejected.
     #[test]
     #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
-    fn signed_value_above_one_fails() {
-        let t = make_test_data_with_signed_value(NoteValue::from_raw(2));
+    fn signed_value_one_fails() {
+        let t = make_test_data_with_signed_value(NoteValue::from_raw(1));
+        let pi = t.instance.to_halo2_instance();
+
+        let prover = MockProver::run(K, &t.circuit, vec![pi]).unwrap();
+        assert_rejects(prover);
+    }
+
+    #[test]
+    #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
+    fn signed_value_above_two_fails() {
+        let t = make_test_data_with_signed_value(NoteValue::from_raw(3));
         let pi = t.instance.to_halo2_instance();
 
         let prover = MockProver::run(K, &t.circuit, vec![pi]).unwrap();
@@ -2467,7 +2483,7 @@ mod tests {
         let attacker_recipient = attacker_fvk.address_at(0u32, Scope::External);
         let attacker_output = voting_crypto_deps::new_note(
             attacker_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(HOTKEY_OUTPUT_NOTE_VALUE),
             voting_crypto_deps::rho_from_nullifier(t.instance.nf_signed),
             NoteVersion::V3,
             &mut rng,
