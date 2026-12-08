@@ -12,6 +12,7 @@ use crate::ff::{Field, PrimeField, PrimeFieldBits};
 use crate::group::{Curve, GroupEncoding};
 use crate::rand::{CryptoRng, Rng};
 use voting_crypto_deps::halo2_proofs::circuit::Value;
+use voting_crypto_deps::orchard::keys::CommitIvkRandomness;
 use voting_crypto_deps::orchard::{
     constants::{
         fixed_bases::{COMMIT_IVK_PERSONALIZATION, NOTE_COMMITMENT_PERSONALIZATION},
@@ -92,7 +93,12 @@ pub enum PrecomputedRandomnessLocation {
 pub struct RealNoteInput {
     /// The note being delegated.
     pub note: Note,
-    /// The note's full viewing key.
+    /// The full viewing key that received the note at `scope`.
+    ///
+    /// It must share `ak` and `nk` with the bundle key, and only its `rivk`
+    /// may differ: the bundle key itself, or a receiving key derived from it
+    /// (such as a one-time IVK). Its `rivk` for `scope` is this slot's
+    /// condition 11 witness.
     pub fvk: FullViewingKey,
     /// Merkle authentication path for the note commitment.
     pub merkle_path: MerklePath,
@@ -101,7 +107,7 @@ pub struct RealNoteInput {
     /// This must satisfy [`ImtProofData`]'s tree contract and authenticate to
     /// the same nullifier IMT root used for the bundle.
     pub imt_proof: ImtProofData,
-    /// Whether this note uses the internal (change) or external scope.
+    /// The scope at which `fvk` received the note.
     pub scope: Scope,
 }
 
@@ -149,9 +155,8 @@ fn u64_bits(value: u64) -> impl Iterator<Item = bool> {
 
 // Derives the external IVK scalar from the full viewing key and spend validating key.
 // Used to construct padding `(g_d_pad, pk_d_pad)` pairs such that the in-circuit
-// `pk_d = [selected_ivk] * g_d` check (condition 11) holds against the same ivk
-// the circuit derives in condition 5. Padding always uses `is_internal = false`,
-// so the external rivk is the correct scope.
+// `pk_d = [ivk] * g_d` check (condition 11) holds. Padding slots witness the
+// bundle key's external `rivk`.
 // Note: Orchard's `FullViewingKey::to_ivk` does not expose the inner Ivk scalar;
 // if it did (e.g. `fvk.ivk_scalar(scope)`), we could drop this re-implementation.
 fn external_ivk_scalar(fvk: &FullViewingKey, ak: &SpendValidatingKey) -> pallas::Scalar {
@@ -210,7 +215,7 @@ fn validate_padding_slot_index(slot_index: usize) -> Result<(), DelegationBuildE
 // `g_d_pad` is domain-separated from Orchard's `DiversifyHash`, so the pair is
 // intentionally not a valid `voting_crypto_deps::orchard::Address`. `pk_d_pad = [ivk] * g_d_pad`
 // satisfies condition 11 by construction (callers must pass the external ivk,
-// since padding pins `is_internal = false`). Both points are wrapped as
+// matching the external `rivk` padding slots witness). Both points are wrapped as
 // `NonIdentityPallasPoint` via `non_identity_padding_point` so the invariant fails at
 // the builder rather than at proof time.
 fn padding_points(
@@ -430,6 +435,7 @@ fn build_padding_slot(
     pad_idx: usize,
     nk: pallas::Base,
     dom: pallas::Base,
+    rivk: CommitIvkRandomness,
     ivk: pallas::Scalar,
     imt_provider: &impl ImtProvider,
     rng: &mut impl Rng,
@@ -479,7 +485,7 @@ fn build_padding_slot(
         imt_nf_bounds: Value::known(imt_proof.nf_bounds),
         imt_leaf_pos: Value::known(imt_proof.leaf_pos),
         imt_path: Value::known(imt_proof.path),
-        is_internal: Value::known(false),
+        rivk: Value::known(rivk),
     };
 
     Ok(PaddingSlot {
@@ -515,6 +521,7 @@ pub(super) fn build_padding_slot_for_testing(
         pad_idx,
         fvk.nk().inner(),
         dom,
+        fvk.rivk(Scope::External),
         external_ivk_scalar(fvk, ak),
         imt_provider,
         rng,
@@ -535,6 +542,12 @@ pub(super) fn build_padding_slot_for_testing(
 pub enum DelegationBuildError {
     /// Must have 1 to `circuit::MAX_REAL_NOTES` real notes.
     InvalidNoteCount(usize),
+    /// A real note's `fvk` does not share `ak` and `nk` with the bundle key,
+    /// or does not receive the note at its `scope`.
+    NoteKeyMismatch {
+        /// Index of the delegated note.
+        index: usize,
+    },
     /// The high-level bundle builder accepts only Ironwood V3 notes.
     UnsupportedNoteVersion {
         /// Index of the delegated note that used the wrong version.
@@ -596,6 +609,13 @@ impl std::fmt::Display for DelegationBuildError {
                     "invalid note count: {} (expected 1–{})",
                     n,
                     circuit::MAX_REAL_NOTES
+                )
+            }
+            DelegationBuildError::NoteKeyMismatch { index } => {
+                write!(
+                    f,
+                    "delegated note {index} is not received by a key sharing ak and nk \
+                     with the bundle key"
                 )
             }
             DelegationBuildError::UnsupportedNoteVersion {
@@ -747,6 +767,7 @@ pub fn build_delegation_bundle(
     // Derive key material.
     let nk_val = fvk.nk().inner();
     let ak: SpendValidatingKey = fvk.clone().into();
+    let rivk = fvk.rivk(Scope::External);
     let ivk = external_ivk_scalar(fvk, &ak);
 
     // Derive the nullifier domain for this round (ZIP §Nullifier Domains).
@@ -760,7 +781,7 @@ pub fn build_delegation_bundle(
 
     // Process real notes: derive psi/rcm from rseed, compute the note commitment,
     // real nullifier, and gov nullifier, then pack everything into a NoteSlotWitness.
-    for input in &real_notes {
+    for (index, input) in real_notes.iter().enumerate() {
         let note = &input.note;
         let rho = note.rho();
         let psi = note.rseed().psi(&rho);
@@ -769,6 +790,14 @@ pub fn build_delegation_bundle(
         let cmx = ExtractedNoteCommitment::from(cm.clone()).inner();
         let v_raw = note.value().inner();
         let recipient = note.recipient();
+
+        // Only `rivk` may differ from the bundle key: the circuit derives `ak`
+        // and `nk` once for every slot.
+        if input.fvk.to_bytes()[..64] != fvk.to_bytes()[..64]
+            || input.fvk.scope_for_address(&recipient) != Some(input.scope)
+        {
+            return Err(DelegationBuildError::NoteKeyMismatch { index });
+        }
 
         // Condition 12: real nullifier for IMT non-membership.
         let real_nf = note.nullifier(fvk);
@@ -788,7 +817,7 @@ pub fn build_delegation_bundle(
             imt_nf_bounds: Value::known(input.imt_proof.nf_bounds),
             imt_leaf_pos: Value::known(input.imt_proof.leaf_pos),
             imt_path: Value::known(input.imt_proof.path),
-            is_internal: Value::known(matches!(input.scope, Scope::Internal)),
+            rivk: Value::known(input.fvk.rivk(input.scope)),
         };
 
         note_slots.push(slot);
@@ -802,8 +831,17 @@ pub fn build_delegation_bundle(
     // v * (root - anchor) = 0. All other conditions run unconditionally.
     for i in n_real..circuit::MAX_REAL_NOTES {
         let pad_idx = i - n_real; // index into precomputed.padded_notes
-        let padding =
-            build_padding_slot(i, pad_idx, nk_val, dom, ivk, imt_provider, rng, precomputed)?;
+        let padding = build_padding_slot(
+            i,
+            pad_idx,
+            nk_val,
+            dom,
+            rivk,
+            ivk,
+            imt_provider,
+            rng,
+            precomputed,
+        )?;
 
         note_slots.push(padding.witness);
         cmx_values.push(padding.cmx);
@@ -1114,7 +1152,6 @@ mod tests {
         assert_known(&padding.witness.imt_path, |actual| {
             *actual == imt_proof.path
         });
-        assert_known(&padding.witness.is_internal, |actual| !*actual);
     }
 
     /// Helper: create 1 to `circuit::MAX_REAL_NOTES` real note inputs with a
@@ -1124,7 +1161,7 @@ mod tests {
     /// `(inputs, nc_root)` where `nc_root` is the shared anchor.
     ///
     fn make_real_note_inputs_with_version(
-        fvk: &FullViewingKey,
+        fvks: &[&FullViewingKey],
         values: &[u64],
         scopes: &[Scope],
         note_version: NoteVersion,
@@ -1134,10 +1171,12 @@ mod tests {
         let n = values.len();
         assert!((1..=circuit::MAX_REAL_NOTES).contains(&n));
         assert_eq!(n, scopes.len());
+        assert_eq!(n, fvks.len());
 
         // Create notes.
         let mut notes = Vec::with_capacity(n);
         for (idx, &v) in values.iter().enumerate() {
+            let fvk = fvks[idx];
             let recipient = fvk.address_at(0u32, scopes[idx]);
             let note_value = NoteValue::from_raw(v);
             let (_, _, dummy_parent) = Note::dummy(&mut *rng, None, note_version);
@@ -1190,12 +1229,12 @@ mod tests {
             }
             let merkle_path = MerklePath::from_parts(i as u32, auth_path);
 
-            let real_nf = note.nullifier(fvk);
+            let real_nf = note.nullifier(fvks[i]);
             let imt_proof = imt_provider.non_membership_proof(real_nf.inner()).unwrap();
 
             inputs.push(RealNoteInput {
                 note,
-                fvk: fvk.clone(),
+                fvk: fvks[i].clone(),
                 merkle_path,
                 imt_proof,
                 scope: scopes[i],
@@ -1213,7 +1252,7 @@ mod tests {
         rng: &mut impl Rng,
     ) -> (Vec<RealNoteInput>, pallas::Base) {
         make_real_note_inputs_with_version(
-            fvk,
+            &vec![fvk; values.len()],
             values,
             scopes,
             DELEGATION_NOTE_VERSION,
@@ -1609,7 +1648,8 @@ mod tests {
         let imt_proof = test_imt_proof();
         let imt = RecordingImtProvider::returning(imt_proof.clone());
 
-        let padding = build_padding_slot(3, 0, nk, dom, ivk, &imt, &mut rng, None).unwrap();
+        let rivk = fvk.rivk(Scope::External);
+        let padding = build_padding_slot(3, 0, nk, dom, rivk, ivk, &imt, &mut rng, None).unwrap();
 
         let (g_d_pad, pk_d_pad) =
             padding_points(3, ivk).expect("test padding points should be valid");
@@ -1646,7 +1686,9 @@ mod tests {
             },
         );
         assert_known(&padding.witness.v, |actual| *actual == NoteValue::ZERO);
-        assert_known(&padding.witness.is_internal, |actual| !*actual);
+        assert_known(&padding.witness.rivk, |actual| {
+            actual.inner() == rivk.inner()
+        });
         assert_known(&padding.witness.imt_nf_bounds, |actual| {
             *actual == imt_proof.nf_bounds
         });
@@ -1669,6 +1711,7 @@ mod tests {
         let nk = fvk.nk().inner();
         let dom = derive_nullifier_domain(pallas::Base::random(&mut rng));
         let ivk = external_ivk_scalar(&fvk, &ak);
+        let rivk = fvk.rivk(Scope::External);
         let imt_proof = test_imt_proof();
         let imt = RecordingImtProvider::returning(imt_proof.clone());
 
@@ -1681,7 +1724,8 @@ mod tests {
         };
 
         let padding =
-            build_padding_slot(4, 1, nk, dom, ivk, &imt, &mut rng, Some(&precomputed)).unwrap();
+            build_padding_slot(4, 1, nk, dom, rivk, ivk, &imt, &mut rng, Some(&precomputed))
+                .unwrap();
 
         let requested_nfs = imt.requested_nfs.borrow();
         assert_padding_slot_matches(
@@ -1761,6 +1805,7 @@ mod tests {
         let nk = fvk.nk().inner();
         let dom = derive_nullifier_domain(pallas::Base::random(&mut rng));
         let ivk = external_ivk_scalar(&fvk, &ak);
+        let rivk = fvk.rivk(Scope::External);
         let imt = RecordingImtProvider::returning(test_imt_proof());
 
         let (padded_note, rho, rseed) = precomputed_padding_note(&mut rng);
@@ -1771,7 +1816,8 @@ mod tests {
         };
 
         let padding =
-            build_padding_slot(3, 0, nk, dom, ivk, &imt, &mut rng, Some(&precomputed)).unwrap();
+            build_padding_slot(3, 0, nk, dom, rivk, ivk, &imt, &mut rng, Some(&precomputed))
+                .unwrap();
         let parts = crate::delegation::synthetic_padding_note_parts(&fvk, 3, rho, rseed).unwrap();
 
         assert_eq!(
@@ -1813,6 +1859,7 @@ mod tests {
             0,
             fvk.nk().inner(),
             derive_nullifier_domain(pallas::Base::random(&mut rng)),
+            fvk.rivk(Scope::External),
             external_ivk_scalar(&fvk, &ak),
             &imt,
             &mut rng,
@@ -1845,6 +1892,7 @@ mod tests {
             0,
             fvk.nk().inner(),
             derive_nullifier_domain(pallas::Base::random(&mut rng)),
+            fvk.rivk(Scope::External),
             external_ivk_scalar(&fvk, &ak),
             &imt,
             &mut rng,
@@ -1965,7 +2013,7 @@ mod tests {
         let output_recipient = fvk.address_at(1u32, Scope::External);
         let imt = SpacedLeafImtProvider::new();
         let (inputs, nc_root) = make_real_note_inputs_with_version(
-            &fvk,
+            &[&fvk],
             &[13_000_000],
             &[Scope::External],
             NoteVersion::V2,
@@ -1992,6 +2040,102 @@ mod tests {
                 index: 0,
                 note_version: NoteVersion::V2
             })
+        ));
+    }
+
+    /// Returns a key sharing `ak` and `nk` with `fvk` under a fresh `rivk`, the
+    /// shape of a one-time receiving key.
+    fn receiving_key(fvk: &FullViewingKey, rng: &mut impl Rng) -> FullViewingKey {
+        let mut bytes = fvk.to_bytes();
+        bytes[64..].copy_from_slice(&pallas::Scalar::random(rng).to_repr());
+        FullViewingKey::from_bytes(&bytes).expect("a random rivk gives a valid key")
+    }
+
+    /// Builds a two-note bundle for `fvk` from notes received by `note_fvks`
+    /// at `scopes`.
+    fn build_mixed_key_bundle(
+        fvk: &FullViewingKey,
+        note_fvks: [&FullViewingKey; 2],
+        scopes: [Scope; 2],
+        rng: &mut (impl Rng + CryptoRng),
+    ) -> Result<DelegationBundle, DelegationBuildError> {
+        let imt = SpacedLeafImtProvider::new();
+        let (inputs, nc_root) = make_real_note_inputs_with_version(
+            &note_fvks,
+            &[7_000_000, 7_000_000],
+            &[Scope::External, Scope::External],
+            DELEGATION_NOTE_VERSION,
+            &imt,
+            &mut *rng,
+        );
+        let inputs = inputs
+            .into_iter()
+            .zip(scopes)
+            .map(|(input, scope)| RealNoteInput { scope, ..input })
+            .collect();
+        build_delegation_bundle(
+            inputs,
+            fvk,
+            pallas::Scalar::random(&mut *rng),
+            fvk.address_at(1u32, Scope::External),
+            pallas::Base::random(&mut *rng),
+            nc_root,
+            pallas::Base::random(&mut *rng),
+            &imt,
+            rng,
+            None,
+        )
+    }
+
+    #[test]
+    #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
+    fn test_note_from_receiving_key_verifies() {
+        let mut rng = OsRng;
+        let sk = SpendingKey::random(&mut rng);
+        let fvk: FullViewingKey = (&sk).into();
+        let receiving = receiving_key(&fvk, &mut rng);
+
+        let bundle = build_mixed_key_bundle(
+            &fvk,
+            [&fvk, &receiving],
+            [Scope::External, Scope::External],
+            &mut rng,
+        )
+        .unwrap();
+
+        verify_bundle(&bundle);
+    }
+
+    #[test]
+    fn test_note_key_mismatch_is_rejected() {
+        let mut rng = OsRng;
+        let sk = SpendingKey::random(&mut rng);
+        let fvk: FullViewingKey = (&sk).into();
+        let other_sk = SpendingKey::random(&mut rng);
+        let other: FullViewingKey = (&other_sk).into();
+
+        // A key with a different `ak` and `nk`.
+        let result = build_mixed_key_bundle(
+            &fvk,
+            [&fvk, &other],
+            [Scope::External, Scope::External],
+            &mut rng,
+        );
+        assert!(matches!(
+            result,
+            Err(DelegationBuildError::NoteKeyMismatch { index: 1 })
+        ));
+
+        // The right key at the wrong scope.
+        let result = build_mixed_key_bundle(
+            &fvk,
+            [&fvk, &fvk],
+            [Scope::External, Scope::Internal],
+            &mut rng,
+        );
+        assert!(matches!(
+            result,
+            Err(DelegationBuildError::NoteKeyMismatch { index: 1 })
         ));
     }
 

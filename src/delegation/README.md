@@ -46,8 +46,7 @@ in `imt.rs` for delegation-only hashes.
    * **nk**: nullifier deriving key.
    * **ak**: spend validating key (the long-lived public key for spend authorization).
    * **alpha**: a fresh random scalar used to rerandomize the spend authorization key for each transaction.
-   * **rivk**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (external scope).
-   * **rivk_internal**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (internal/change scope).
+   * **rivk**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment of the signed note's key (external scope).
    * **rcm_signed**: the note commitment trapdoor (randomness).
    * **g_d_signed**: the diversified generator from the note recipient's address.
    * **pk_d_signed**: the diversified transmission key from the note recipient's address.
@@ -68,7 +67,7 @@ in `imt.rs` for delegation-only hashes.
    * **cm**: note commitment, witnessed as an ECC point.
    * **path**: Sinsemilla-based Merkle authentication path (32 siblings).
    * **pos**: leaf position in the note commitment tree.
-   * **is_internal**: boolean flag — 1 for internal (change) scope notes, 0 for external scope notes.
+   * **rivk**: the CommitIvk randomness of the key that received this note. Every slot shares `ak` and `nk` with condition 5, but `rivk` may differ per slot.
    * **imt_nf_bounds**: three sorted nullifier boundaries `[nf_lo, nf_mid, nf_hi]` from the K=2 punctured-range leaf.
    * **imt_leaf_pos**: position of the leaf in the IMT.
    * **imt_path**: Poseidon-based IMT Merkle authentication path (29 pure siblings).
@@ -81,8 +80,8 @@ in `imt.rs` for delegation-only hashes.
    * **remainder**: honestly `v_total mod 12,500,000`, witnessed as a free advice. Range-checked to `[0, 2^24)` rather than `[0, BALLOT_DIVISOR)` (see §8 "Soundness scope").
 
 - Internal wires (not public inputs, not free witnesses)
-   * **ivk**: derived in condition 5 (CommitIvk with external `rivk`), shared with condition 11.
-   * **ivk_internal**: derived in condition 5 (CommitIvk with internal `rivk_internal`), shared with condition 11.
+   * **ivk**: derived in condition 5 (CommitIvk with the signed note's `rivk`).
+   * **ivk_1..5**: derived per slot in condition 11 (CommitIvk with the slot's `rivk`).
    * **cmx_1..5**: produced by per-note condition 9, consumed by condition 3.
    * **v_1..5**: produced by per-note condition 9, consumed by conditions 7 and 8.
 
@@ -142,7 +141,8 @@ The keystone branch's in-circuit conditions therefore sort into three
 buckets, useful for auditing future refactors:
 
 - **Protocol-relevant.** Condition 5 (the prover knows `(ak, nk, rivk)`
-  consistent with the real-note slots' `ivk`); condition 4
+  for the signed note, and its `ak` and `nk` cells are reused by every
+  real-note slot's condition 11); condition 4
   (`rk = [α]·SpendAuthG + ak`).
 - **Wallet-authorization binding (load-bearing as a chain).** Condition
   1 requires `v_signed = 1`, ensuring the wallet renders the spend.
@@ -258,11 +258,10 @@ Where:
 
 ## 5. CommitIvk & Diversified Address Integrity
 
-Purpose: proves the signed note's address belongs to the same key material `(ak, nk)`. Derives `ivk` (external) and `ivk_internal` — used by condition 11 for per-note ownership checks with scope selection.
+Purpose: proves the signed note's address belongs to the same key material `(ak, nk)`. Condition 11 reuses the same `ak` and `nk` cells for per-note ownership checks.
 
 ```
 ivk = CommitIvk_rivk(ExtractP(ak_P), nk)
-ivk_internal = CommitIvk_rivk_internal(ExtractP(ak_P), nk)
 pk_d_signed = [ivk] * g_d_signed
 ```
 
@@ -272,17 +271,16 @@ Without address integrity, the nullifier integrity proves "I know (nk, rho, psi,
 
 The `ivk = ⊥` case is handled internally by `CommitDomain::short_commit`: incomplete addition allows the identity to occur, and synthesis detects this edge case and aborts proof creation. No explicit conditional is needed in the circuit.
 
-**Both ivk values are internal wires** — they are NOT constrained to public inputs. They flow directly to condition 11 (per-note address checks) via cell reuse. `ivk_internal` is derived identically to `ivk` but uses `rivk_internal` (the change-scope blinding factor) instead of `rivk`.
+**ivk is an internal wire** — it is NOT constrained to a public input.
 
 Where:
 - **ak_P** — the spend validating key (shared with condition 4). `ExtractP(ak_P)` extracts its x-coordinate.
 - **nk** — the nullifier deriving key (shared with conditions 2, 12, 14).
 - **rivk** — the CommitIvk randomness for external scope, extracted from the full viewing key via `fvk.rivk(Scope::External)`.
-- **rivk_internal** — the CommitIvk randomness for internal (change) scope, extracted via `fvk.rivk(Scope::Internal)`.
 - **g_d_signed** — the diversified generator from the note recipient's address.
 - **pk_d_signed** — the diversified transmission key from the note recipient's address.
 
-**Constructions:** Shared `circuit::address_ownership::prove_address_ownership` (CommitIvk + `[ivk]*g_d` + constrain to pk_d). Uses `CommitIvkChip`, `SinsemillaChip` (config 1), `EccChip` internally. A second `commit_ivk` call derives `ivk_internal`.
+**Constructions:** Shared `circuit::address_ownership::prove_address_ownership` (CommitIvk + `[ivk]*g_d` + constrain to pk_d). Uses `CommitIvkChip`, `SinsemillaChip` (config 1), `EccChip` internally.
 
 ## 6. Output Note Commitment Integrity
 
@@ -408,26 +406,22 @@ For padding (dummy) notes (v=0), the auth path is unconstrained — the builder 
 
 ## 11. Diversified Address Integrity (x5)
 
-Purpose: prove each note's address was derived from the correct scope-specific `ivk` established in condition 5.
+Purpose: prove each note's address belongs to a key with the `ak` and `nk` of condition 5.
 
 ```
-selected_ivk = ivk + is_internal * (ivk_internal - ivk)
-pk_d = [selected_ivk] * g_d
+ivk_i = CommitIvk_rivk_i(ExtractP(ak_P), nk)
+pk_d = [ivk_i] * g_d
 ```
 
-The `q_scope_select` custom gate muxes between `ivk` (external scope) and `ivk_internal` (internal/change scope) based on the per-note `is_internal` flag. External notes use `ivk` derived from `rivk`; internal (change) notes use `ivk_internal` derived from `rivk_internal`. The gate constrains `is_internal` to be boolean.
+Each slot witnesses its own `rivk_i` and copies the `ak` and `nk` cells from condition 5. A note's nullifier depends only on `nk` and its spend authorization only on `ak`, so every note in the bundle is spendable by the delegator. This matches Orchard's action circuit, where `rivk` is also a free witness. It covers the wallet's external and internal (change) keys and receiving keys derived from them, such as one-time IVKs, which keep `ak` and `nk` and replace `rivk`.
 
 Where:
-- **ivk** — the external-scope internal wire from condition 5.
-- **ivk_internal** — the internal-scope internal wire from condition 5.
-- **is_internal** — per-note boolean flag used directly by the `q_scope_select` gate for the mux.
-- **selected_ivk** — the muxed result, converted to `ScalarVar` for ECC multiplication.
+- **ak_P**, **nk** — the cells from condition 5.
+- **rivk_i** — the slot's CommitIvk randomness.
 - **g_d** — the diversified generator from the note's address.
 - **pk_d** — the diversified transmission key from the note's address.
 
-This ensures all five delegated notes belong to the same wallet (same key material `(ak, nk)`), while allowing both external and internal (change) notes.
-
-**Constructions:** `q_scope_select`, `EccChip` (ScalarVar, variable-base mul).
+**Constructions:** Shared `prove_address_ownership` gadget, as in condition 5.
 
 ## 12. Private Nullifier Derivation (x5)
 
@@ -500,9 +494,9 @@ The result is constrained to the public input offsets in `GOV_NULL_PUBLIC_OFFSET
 
 - **"Why two Sinsemilla configs (and two NoteCommitChips)?"** — This mirrors the audited Orchard action circuit, which uses two Sinsemilla configs (one for spend-side NoteCommit, one for output-side NoteCommit) with column assignments `advices[..5]` and `advices[5..]`. Each `SinsemillaChip::configure` call creates its own selectors and gates, and each `NoteCommitChip::configure` creates decomposition/canonicity gates tied to the Sinsemilla config it receives — so two Sinsemilla configs require two NoteCommitChips. We replicate this exact layout so the delegation circuit inherits the audited chip wiring without modification. It may be possible to collapse to a single config (condition 9 already runs 5 NoteCommits on config 1 without conflict), but reusing the known-correct pattern avoids the need for a separate audit of the chip interaction.
 
-- **"Why are padding (dummy) notes bound to the real ivk, and why not a real Orchard address?"** — Padding slots must still pass condition 11 (`pk_d = [selected_ivk] * g_d`) using the ivk derived in condition 5; otherwise the circuit would need a per-slot bypass that real notes could also exploit. Instead of constructing a real Orchard address with `fvk.address_at(...)` (which would burn an otherwise-spendable diversifier index on every proof and tie padding to a real receive-capable address), the builder synthesizes a padding pair outside the Orchard address API:
+- **"Why are padding (dummy) notes bound to the real ivk, and why not a real Orchard address?"** — Padding slots must still pass condition 11 (`pk_d = [ivk_i] * g_d`) using the `ak` and `nk` of condition 5; otherwise the circuit would need a per-slot bypass that real notes could also exploit. Instead of constructing a real Orchard address with `fvk.address_at(...)` (which would burn an otherwise-spendable diversifier index on every proof and tie padding to a real receive-capable address), the builder synthesizes a padding pair outside the Orchard address API:
    - `g_d_pad = hash_to_curve("shielded-vote/padding-v1")(slot_index_le_bytes)` — domain-separated from Orchard's `DiversifyHash` and not derived through Orchard diversifier selection, so `(g_d_pad, pk_d_pad)` is intentionally not an `orchard::Address`.
-   - `pk_d_pad = [ivk_external] * g_d_pad` — satisfies condition 11 by construction. Padding always uses the **external** ivk (`is_internal = false`), independent of the real notes' scopes, so the `q_scope_select` mux selects `ivk_external` and the equality check holds.
+   - `pk_d_pad = [ivk_external] * g_d_pad` — satisfies condition 11 by construction. Padding slots always witness the bundle key's **external** `rivk`, independent of the real notes' keys, so the slot derives `ivk_external` and the equality check holds.
    - `rho`/`rseed` are sampled fresh (or replayed from `PrecomputedRandomness.padded_notes` for ZIP-244 sighash determinism), `psi`/`rcm` are derived from `rseed` exactly as Orchard does, and the note commitment / real nullifier are computed off-circuit by builder helpers that mirror Orchard's `NoteCommit` and `DeriveNullifier` bit-for-bit.
 
    The padding note still has `v = 0`, so condition 10 skips the Merkle root check via `v * (root - nc_root) = 0` and the auth path can be `MerklePath::dummy(...)`. Conditions 9 (note commitment integrity), 11 (address ownership against `ivk_external`), 12 (real nullifier), 13 (IMT non-membership against `nf_imt_root`), and 14 (alternate nullifier publication) all run unconditionally on the synthesized values. The published `gov_null` for a padding slot is harmless — the consuming protocol can ignore alternate nullifiers from zero-value slots or treat them as no-ops.
