@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.16.0
+
 ### Changed
 
 - **Breaking, new delegation verifying key.** The delegation statement now
@@ -25,6 +27,8 @@
   `build_delegation_bundle` returns the new
   `DelegationBuildError::NoteKeyMismatch` when that key does not share `ak`
   and `nk` with the bundle key or does not receive the note at `scope`.
+- Prepared `voting-circuits 0.16.0` on the same Common 5.4 family as
+  0.15.0. It reuses the published `voting-crypto-deps 0.5.0`.
 
 ## v0.15.0
 

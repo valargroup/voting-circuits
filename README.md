@@ -43,7 +43,7 @@ packages, so Zakura consumers use a plain dependency declaration.
 LRZ consumers select the crates.io package family explicitly:
 
 ```toml
-voting-circuits = { version = "0.15", default-features = false, features = ["lrz"] }
+voting-circuits = { version = "0.16", default-features = false, features = ["lrz"] }
 ```
 
 The default Zakura features and `lrz` are mutually exclusive. Disabling default
