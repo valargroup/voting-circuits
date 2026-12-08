@@ -32,7 +32,6 @@ use std::vec::Vec;
 use voting_crypto_deps::CircuitValue as _;
 use voting_crypto_deps::{CommitIvkRandomness, DiversifiedTransmissionKey, NullifierDerivingKey};
 
-use crate::ff::PrimeField as _;
 use crate::group::{Curve, GroupEncoding};
 use voting_crypto_deps::composition::{
     assign_free_advice, derive_nullifier, note_commit, AddChip, AddConfig, AddInstruction,
@@ -42,7 +41,7 @@ use voting_crypto_deps::composition::{
 use voting_crypto_deps::halo2_gadgets::{
     ecc::{
         chip::{EccChip, EccConfig},
-        CircuitVersion, NonIdentityPoint, Point, ScalarFixed, ScalarVar,
+        CircuitVersion, NonIdentityPoint, Point, ScalarFixed,
     },
     poseidon::{
         primitives::{self as poseidon, ConstantLength},
@@ -55,10 +54,7 @@ use voting_crypto_deps::halo2_gadgets::{
             MerklePath as GadgetMerklePath,
         },
     },
-    utilities::{
-        bool_check,
-        lookup_range_check::{LookupRangeCheck, LookupRangeCheckConfig},
-    },
+    utilities::lookup_range_check::{LookupRangeCheck, LookupRangeCheckConfig},
 };
 use voting_crypto_deps::halo2_proofs::{
     circuit::{floor_planner, AssignedCell, Layouter, Value},
@@ -299,9 +295,6 @@ pub struct Config {
     // Enforces: v * (root - nc_root) = 0 (Merkle check, skipped for v=0 dummy notes),
     // imt_root = nf_imt_root.
     q_per_note: Selector,
-    // Per-note scope selection gate (condition 11).
-    // Muxes between ivk (external) and ivk_internal based on is_internal flag.
-    q_scope_select: Selector,
     // IMT non-membership gates (condition 13): conditional swap + interval check.
     imt_config: ImtNonMembershipConfig,
 }
@@ -382,9 +375,10 @@ pub(super) struct NoteSlotWitness {
     pub(super) imt_nf_bounds: Value<[pallas::Base; 3]>,
     pub(super) imt_leaf_pos: Value<u32>,
     pub(super) imt_path: Value<[pallas::Base; IMT_DEPTH]>,
-    /// Whether this note uses the internal (change) scope.
-    /// When true, `ivk_internal` is used for Condition 11 instead of `ivk`.
-    pub(super) is_internal: Value<bool>,
+    /// `rivk` of the key that received this note (condition 11). Notes of one
+    /// bundle share `ak` and `nk` but may differ here: the parent's external or
+    /// internal key, or a receiving key derived from it.
+    pub(super) rivk: Value<CommitIvkRandomness>,
 }
 
 // ================================================================
@@ -404,7 +398,6 @@ pub struct Circuit {
     ak: Value<SpendValidatingKey>,
     alpha: Value<pallas::Scalar>,
     rivk: Value<CommitIvkRandomness>,
-    rivk_internal: Value<CommitIvkRandomness>,
     rcm_signed: Value<pallas::Scalar>,
     g_d_signed: Value<NonIdentityPallasPoint>,
     pk_d_signed: Value<DiversifiedTransmissionKey>,
@@ -447,10 +440,6 @@ impl Circuit {
             rivk: Value::known(voting_crypto_deps::viewing_randomness(
                 &fvk,
                 Scope::External,
-            )),
-            rivk_internal: Value::known(voting_crypto_deps::viewing_randomness(
-                &fvk,
-                Scope::Internal,
             )),
             rcm_signed: Value::known(rcm_signed),
             g_d_signed: Value::known(voting_crypto_deps::diversified_base(&sender_address)),
@@ -625,28 +614,6 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             )
         });
 
-        // Scope selection gate (condition 11): muxes between external and internal ivk.
-        // Defense-by-rejection: `is_internal` is client-witnessed, but a wrong
-        // flag selects the wrong ivk and makes the downstream
-        // `pk_d = [selected_ivk] * g_d` equality fail.
-        let q_scope_select = meta.selector();
-        meta.create_gate("scope ivk select", |meta| {
-            let q = meta.query_selector(q_scope_select);
-            let is_internal = meta.query_advice(advices[0], Rotation::cur());
-            let ivk = meta.query_advice(advices[1], Rotation::cur());
-            let ivk_internal = meta.query_advice(advices[2], Rotation::cur());
-            let selected_ivk = meta.query_advice(advices[3], Rotation::cur());
-            // selected_ivk = ivk + is_internal * (ivk_internal - ivk)
-            let expected = ivk.clone() + is_internal.clone() * (ivk_internal - ivk);
-            Constraints::with_selector(
-                q,
-                [
-                    ("bool_check is_internal", bool_check(is_internal)),
-                    ("scope select", selected_ivk - expected),
-                ],
-            )
-        });
-
         // IMT non-membership gates (condition 13): conditional swap + interval check.
         let imt_config = ImtNonMembershipConfig::configure(meta, &advices);
 
@@ -755,7 +722,6 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             merkle_configs,
             imt_poseidon_configs,
             q_per_note,
-            q_scope_select,
             imt_config,
         }
     }
@@ -915,50 +881,25 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // ivk = ⊥ or pk_d_signed = [ivk] * g_d_signed where ivk = CommitIvk_rivk(ExtractP(ak_P), nk).
         // The ⊥ case is handled internally by CommitDomain::short_commit.
         //
-        // Save ak cell before prove_address_ownership consumes it — we need it
-        // again below for deriving ivk_internal.
+        // The `ak` cell is reused by every slot's condition 11.
         let ak = ak_P.extract_p().inner().clone();
-        let ak_for_internal = ak.clone();
         let rivk = ScalarFixed::new(
             ecc_chip.clone(),
             layouter.namespace(|| "rivk"),
             self.rivk.map(|rivk| rivk.circuit_value()),
         )?;
-        let ivk_cell = prove_address_ownership(
+        prove_address_ownership(
             config.sinsemilla_chip_1(),
             ecc_chip.clone(),
             config.commit_ivk_chip(),
             layouter.namespace(|| "cond5"),
             "cond5",
-            ak,
+            ak.clone(),
             nk.clone(),
             rivk,
             &g_d_signed,
             &pk_d_signed,
         )?;
-
-        // ---------------------------------------------------------------
-        // Derive ivk_internal = CommitIvk(ak, nk, rivk_internal).
-        // Used by Condition 11 for notes with internal (change) scope.
-        // ---------------------------------------------------------------
-        let ivk_internal_cell = {
-            use voting_crypto_deps::composition::commit_ivk;
-            let rivk_internal = ScalarFixed::new(
-                ecc_chip.clone(),
-                layouter.namespace(|| "rivk_internal"),
-                self.rivk_internal.map(|rivk| rivk.circuit_value()),
-            )?;
-            let ivk_internal = commit_ivk(
-                config.sinsemilla_chip_1(),
-                ecc_chip.clone(),
-                config.commit_ivk_chip(),
-                layouter.namespace(|| "commit_ivk_internal"),
-                ak_for_internal,
-                nk.clone(),
-                rivk_internal,
-            )?;
-            ivk_internal.inner().clone()
-        };
 
         // ---------------------------------------------------------------
         // Condition 1: Signed note commitment integrity.
@@ -1164,8 +1105,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 &config,
                 &mut layouter,
                 ecc_chip.clone(),
-                &ivk_cell,
-                &ivk_internal_cell,
+                &ak,
                 &nk,
                 &dom_cell,
                 &nc_root_cell,
@@ -1573,8 +1513,7 @@ fn synthesize_note_slot(
     config: &Config,
     layouter: &mut impl Layouter<pallas::Base>,
     ecc_chip: EccChip<OrchardFixedBases>,
-    ivk_cell: &AssignedCell<pallas::Base, pallas::Base>,
-    ivk_internal_cell: &AssignedCell<pallas::Base, pallas::Base>,
+    ak_cell: &AssignedCell<pallas::Base, pallas::Base>,
     nk_cell: &AssignedCell<pallas::Base, pallas::Base>,
     dom_cell: &AssignedCell<pallas::Base, pallas::Base>,
     nc_root_cell: &AssignedCell<pallas::Base, pallas::Base>,
@@ -1679,66 +1618,30 @@ fn synthesize_note_slot(
     )?;
 
     // ---------------------------------------------------------------
-    // Condition 11: Diversified address integrity (scope-aware).
-    // pk_d = [selected_ivk] * g_d
-    // where selected_ivk = ivk (external) or ivk_internal, based on is_internal.
+    // Condition 11: Diversified address integrity.
+    // pk_d = [ivk_i] * g_d where ivk_i = CommitIvk_rivk_i(ExtractP(ak_P), nk).
     // ---------------------------------------------------------------
 
-    // Proves this note belongs to the prover's key. External notes use ivk
-    // (derived from rivk in condition 5); internal (change) notes use
-    // ivk_internal (derived from rivk_internal). Defense-by-rejection: if a
-    // client witnesses the wrong `is_internal` flag, the mux selects the wrong
-    // ivk and the address ownership check below rejects.
-
-    // Witness the is_internal flag for this note.
-    let is_internal = assign_free_advice(
-        layouter.namespace(|| format!("note {s} witness is_internal")),
-        config.advices[0],
-        note.is_internal.map(|b| pallas::Base::from(b as u64)),
-    )?;
-
-    // Mux between ivk and ivk_internal using the q_scope_select custom gate.
-    let selected_ivk = layouter.assign_region(
-        || format!("note {s} scope ivk select"),
-        |mut region| {
-            config.q_scope_select.enable(&mut region, 0)?;
-
-            is_internal.copy_advice(|| "is_internal", &mut region, config.advices[0], 0)?;
-            ivk_cell.copy_advice(|| "ivk", &mut region, config.advices[1], 0)?;
-            ivk_internal_cell.copy_advice(|| "ivk_internal", &mut region, config.advices[2], 0)?;
-
-            // Compute the muxed value: ivk + is_internal * (ivk_internal - ivk)
-            let selected = ivk_cell
-                .value()
-                .zip(ivk_internal_cell.value())
-                .zip(is_internal.value())
-                .map(|((ivk, ivk_int), flag)| {
-                    if *flag == pallas::Base::one() {
-                        *ivk_int
-                    } else {
-                        *ivk
-                    }
-                });
-            region.assign_advice(|| "selected_ivk", config.advices[3], 0, || selected)
-        },
-    )?;
-
-    // Convert selected_ivk to a scalar for ECC multiplication.
-    let ivk_scalar = ScalarVar::from_base(
+    // Proves this note belongs to the prover's key, as Orchard's action circuit
+    // does: `ak` and `nk` are the cells shared with conditions 4, 5, 12 and 14,
+    // and `rivk_i` is a free witness. A note received by the parent's external
+    // or internal key, or by any receiving key that keeps the parent's `ak` and
+    // `nk`, passes. A note of another key fails the pk_d equality.
+    let rivk = ScalarFixed::new(
         ecc_chip.clone(),
-        layouter.namespace(|| format!("note {s} selected_ivk to scalar")),
-        &selected_ivk,
+        layouter.namespace(|| format!("note {s} rivk")),
+        note.rivk.map(|rivk| rivk.circuit_value()),
     )?;
-
-    // Compute [selected_ivk] * g_d and check it matches the witnessed pk_d.
-    let (derived_pk_d, _ivk) = g_d.mul(
-        layouter.namespace(|| format!("note {s} [selected_ivk] g_d")),
-        ivk_scalar,
-    )?;
-
-    // Constrain: derived_pk_d == pk_d.
-    derived_pk_d.constrain_equal(
-        layouter.namespace(|| format!("note {s} pk_d equality")),
+    prove_address_ownership(
+        config.sinsemilla_chip_1(),
+        ecc_chip.clone(),
+        config.commit_ivk_chip(),
+        layouter.namespace(|| format!("note {s} cond11")),
+        &format!("note {s} cond11"),
+        ak_cell.clone(),
+        nk_cell.clone(),
+        rivk,
+        &g_d,
         &pk_d,
     )?;
 
@@ -2016,7 +1919,7 @@ mod tests {
     use crate::delegation::imt::{
         derive_nullifier_domain, gov_null_hash, ImtProofData, ImtProvider, SpacedLeafImtProvider,
     };
-    use crate::ff::Field;
+    use crate::ff::{Field, PrimeField as _};
     use crate::rand::rngs::OsRng;
     use std::string::{String, ToString};
     use voting_crypto_deps::halo2_proofs::dev::MockProver;
@@ -2036,7 +1939,7 @@ mod tests {
         auth_path: &[MerkleHashOrchard; MERKLE_DEPTH_ORCHARD],
         pos: u32,
         imt: &ImtProofData,
-        is_internal: bool,
+        rivk: CommitIvkRandomness,
     ) -> NoteSlotWitness {
         let rho = note.rho();
         let psi = voting_crypto_deps::note_psi(note.rseed(), &rho);
@@ -2059,7 +1962,7 @@ mod tests {
             imt_nf_bounds: Value::known(imt.nf_bounds),
             imt_leaf_pos: Value::known(imt.leaf_pos),
             imt_path: Value::known(imt.path),
-            is_internal: Value::known(is_internal),
+            rivk: Value::known(rivk),
         }
     }
 
@@ -2140,7 +2043,13 @@ mod tests {
             .unwrap();
         let gov_null_0 = gov_null_hash(nk_val, dom, real_nf.circuit_value());
 
-        let slot_0 = make_note_slot(&real_note, &auth_path_0, 0u32, &imt_0, false);
+        let slot_0 = make_note_slot(
+            &real_note,
+            &auth_path_0,
+            0u32,
+            &imt_0,
+            voting_crypto_deps::viewing_randomness(&fvk, Scope::External),
+        );
 
         // Padded notes (slots 1-4): synthetic IVK-bound padding points produced by
         // the shared `build_padding_slot` helper. Using the same helper the
@@ -2494,17 +2403,23 @@ mod tests {
         assert_rejects(prover);
     }
 
-    /// Malicious-builder custody test: flipping the scope flag selects the
-    /// wrong IVK, so the note's anchored address can no longer satisfy
-    /// `pk_d = [selected_ivk] * g_d`.
+    /// Malicious-builder custody test: a slot `rivk` other than the one that
+    /// received the note gives a different IVK, so the note's anchored address
+    /// can no longer satisfy `pk_d = [ivk] * g_d`.
     #[test]
     #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
-    fn malicious_is_internal_flag_flip_fails() {
+    fn malicious_wrong_rivk_fails() {
+        let mut rng = OsRng;
         let t = make_test_data();
         let mut circuit = t.circuit;
         let pi = t.instance.to_halo2_instance();
 
-        circuit.notes[0].is_internal = Value::known(true);
+        let other_sk = voting_crypto_deps::random_spending_key(&mut rng);
+        let other: FullViewingKey = (&other_sk).into();
+        circuit.notes[0].rivk = Value::known(voting_crypto_deps::viewing_randomness(
+            &other,
+            Scope::External,
+        ));
 
         let prover = MockProver::run(K, &circuit, vec![pi]).unwrap();
         assert_rejects(prover);
@@ -2663,7 +2578,13 @@ mod tests {
         // All empty siblings — this auth path does not open to nc_root.
         let dummy_auth_path = [MerkleHashOrchard::empty_leaf(); MERKLE_DEPTH_ORCHARD];
         // v > 0 activates condition 10: v * (root - nc_root) = 0.
-        let fake_slot = make_note_slot(&fake_note, &dummy_auth_path, 0u32, &fake_imt, false);
+        let fake_slot = make_note_slot(
+            &fake_note,
+            &dummy_auth_path,
+            0u32,
+            &fake_imt,
+            voting_crypto_deps::viewing_randomness(&fvk2, Scope::External),
+        );
 
         // Replace slot 1 (was padded, v=0) with the fake claim.
         circuit.notes[1] = fake_slot;
@@ -2674,22 +2595,21 @@ mod tests {
         assert!(prover.verify().is_err());
     }
 
-    // Condition 11 copy-constraint: confirms that ivk from condition 5 (the signed
-    // note's key) is enforced in ALL per-note pk_d ownership checks via copy constraint.
-    // If the per-note addresses use a different key, condition 11 fails even though
-    // condition 10 (Merkle path) is skipped (v=0 dummy note).
+    // Condition 11 copy constraints: every slot reuses the `ak` and `nk` cells of
+    // condition 5 (the signed note's key). A note owned by another key fails
+    // condition 11 even with that key's own `rivk` and with condition 10 (Merkle
+    // path) skipped (v=0 dummy note).
     #[test]
     #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
-    fn different_ivk_per_note_fails() {
+    fn foreign_key_note_fails() {
         let mut rng = OsRng;
         let t = make_test_data();
         let mut circuit = t.circuit;
         let pi = t.instance.to_halo2_instance();
 
-        // Build a note from a different key (fvk2). The circuit derives ivk1 in
-        // condition 5 (from fvk1, the signed note's key) and the copy constraint
-        // propagates ivk1 into every condition 11 per-note ownership check.
-        // For this foreign slot: [ivk1] * g_d_fvk2 ≠ pk_d_fvk2, so condition 11 fails.
+        // Build a note from a different key (fvk2) and witness fvk2's own rivk.
+        // The slot still derives CommitIvk(ak1, nk1, rivk2), which is not ivk2,
+        // so [ivk] * g_d_fvk2 ≠ pk_d_fvk2 and condition 11 fails.
         let sk2 = voting_crypto_deps::random_spending_key(&mut rng);
         let fvk2: FullViewingKey = (&sk2).into();
         let addr2 = fvk2.address_at(100u32, Scope::External);
@@ -2711,15 +2631,19 @@ mod tests {
         let dummy_auth_path = [MerkleHashOrchard::empty_leaf(); MERKLE_DEPTH_ORCHARD];
         // v=0: condition 10 (Merkle root check) is skipped.
         // Condition 11 still applies to all slots and cannot be bypassed.
-        let foreign_slot =
-            make_note_slot(&foreign_note, &dummy_auth_path, 0u32, &foreign_imt, false);
+        let foreign_slot = make_note_slot(
+            &foreign_note,
+            &dummy_auth_path,
+            0u32,
+            &foreign_imt,
+            voting_crypto_deps::viewing_randomness(&fvk2, Scope::External),
+        );
 
         circuit.notes[1] = foreign_slot;
 
         let prover = MockProver::run(K, &circuit, vec![pi]).unwrap();
-        // Condition 11: the copy constraint forces ivk from condition 5 (fvk1's ivk)
-        // into this check; [ivk1] * g_d_fvk2 ≠ pk_d_fvk2 so the constraint fails,
-        // confirming substitution of a foreign ivk in condition 11 is impossible.
+        // Condition 11: ak1 and nk1 are copied from condition 5, so no rivk lets a
+        // foreign note pass.
         assert!(prover.verify().is_err());
     }
 

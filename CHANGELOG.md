@@ -15,6 +15,16 @@
 - Proofs for the previous statement do not verify under the new key, and
   proofs for this one do not verify under the previous key. Provers and
   verifiers must move together.
+- **Breaking.** Each note slot now witnesses the `rivk` of the key that
+  received its note, replacing the external and internal `rivk` pair and the
+  `is_internal` scope flag. A bundle can now delegate notes received by keys
+  that share the delegator's `ak` and `nk` under a different `rivk`, such as
+  one-time IVK addresses, which previously failed to prove. The circuit stays
+  at K=12, and this changes the delegation verifying key again.
+- `RealNoteInput::fvk` is now the key that received the note at `scope`.
+  `build_delegation_bundle` returns the new
+  `DelegationBuildError::NoteKeyMismatch` when that key does not share `ak`
+  and `nk` with the bundle key or does not receive the note at `scope`.
 
 ## v0.15.0
 

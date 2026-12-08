@@ -228,13 +228,16 @@ impl PuncturedIntervalGate {
 pub(in crate::delegation) struct ImtNonMembershipConfig {
     swap_gate: MerkleSwapGate,
     interval_gate: PuncturedIntervalGate,
-    /// The first advice column, used for free-witness assignments.
-    advice_0: Column<Advice>,
+    /// Column for the free witnesses (nullifier bounds, path bits and
+    /// siblings). A lightly used column keeps `advices[0]` within the K=12 row
+    /// budget.
+    witness_advice: Column<Advice>,
 }
 
 impl ImtNonMembershipConfig {
     /// Configures IMT gates. Uses `advices[0..5]` for the swap gate and
     /// `advices[0..3]` for the interval gate (overlapping is fine — different selectors).
+    /// Free witnesses go in `advices[8]`.
     pub(in crate::delegation) fn configure(
         meta: &mut plonk::ConstraintSystem<pallas::Base>,
         advices: &[Column<Advice>; 10],
@@ -248,7 +251,7 @@ impl ImtNonMembershipConfig {
         ImtNonMembershipConfig {
             swap_gate,
             interval_gate,
-            advice_0: advices[0],
+            witness_advice: advices[8],
         }
     }
 }
@@ -284,19 +287,19 @@ pub(in crate::delegation) fn synthesize_imt_non_membership<const LANES: usize>(
     // Witness the three nullifier boundaries.
     let imt_nf_lo = assign_free_advice(
         layouter.namespace(|| format!("note {s} imt_nf_lo")),
-        imt_config.advice_0,
+        imt_config.witness_advice,
         imt_nf_bounds.map(|b| b[0]),
     )?;
 
     let imt_nf_mid = assign_free_advice(
         layouter.namespace(|| format!("note {s} imt_nf_mid")),
-        imt_config.advice_0,
+        imt_config.witness_advice,
         imt_nf_bounds.map(|b| b[1]),
     )?;
 
     let imt_nf_hi = assign_free_advice(
         layouter.namespace(|| format!("note {s} imt_nf_hi")),
-        imt_config.advice_0,
+        imt_config.witness_advice,
         imt_nf_bounds.map(|b| b[2]),
     )?;
 
@@ -314,7 +317,7 @@ pub(in crate::delegation) fn synthesize_imt_non_membership<const LANES: usize>(
         poseidon_configs,
         slot,
         layouter,
-        imt_config.advice_0,
+        imt_config.witness_advice,
         leaf_hash,
         imt_leaf_pos,
         imt_path,
