@@ -1974,10 +1974,16 @@ mod tests {
         note_nullifiers: [pallas::Base; 5],
     }
 
-    /// Build a valid merged circuit with 1 real note + 4 padded notes.
+    /// Build a merged circuit with 1 real note + 4 padded notes.
+    ///
+    /// `slot_0_key` maps the bundle key to the key that receives the real note.
+    /// Everything else, including that note's nullifiers, is derived from the
+    /// bundle key, so the circuit is valid exactly when the two share `ak` and
+    /// `nk`.
     fn make_test_data_with_overrides(
         alpha_override: Option<pallas::Scalar>,
         signed_value: NoteValue,
+        slot_0_key: fn(&FullViewingKey) -> FullViewingKey,
     ) -> TestData {
         let mut rng = OsRng;
 
@@ -1998,7 +2004,8 @@ mod tests {
         let nf_imt_root = imt_provider.root();
 
         // Real note (slot 0) with value = 13,000,000.
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let slot_0_fvk = slot_0_key(&fvk);
+        let recipient = slot_0_fvk.address_at(0u32, Scope::External);
         let note_value = NoteValue::from_raw(13_000_000);
         let (_, _, dummy_parent) = voting_crypto_deps::dummy_note(&mut rng, None, NoteVersion::V3);
         let real_note = voting_crypto_deps::new_note(
@@ -2048,7 +2055,7 @@ mod tests {
             &auth_path_0,
             0u32,
             &imt_0,
-            voting_crypto_deps::viewing_randomness(&fvk, Scope::External),
+            voting_crypto_deps::viewing_randomness(&slot_0_fvk, Scope::External),
         );
 
         // Padded notes (slots 1-4): synthetic IVK-bound padding points produced by
@@ -2180,11 +2187,15 @@ mod tests {
     }
 
     fn make_test_data_with_alpha(alpha_override: Option<pallas::Scalar>) -> TestData {
-        make_test_data_with_overrides(alpha_override, NoteValue::from_raw(KEYSTONE_NOTE_VALUE))
+        make_test_data_with_overrides(
+            alpha_override,
+            NoteValue::from_raw(KEYSTONE_NOTE_VALUE),
+            FullViewingKey::clone,
+        )
     }
 
     fn make_test_data_with_signed_value(signed_value: NoteValue) -> TestData {
-        make_test_data_with_overrides(None, signed_value)
+        make_test_data_with_overrides(None, signed_value, FullViewingKey::clone)
     }
 
     fn make_test_data() -> TestData {
@@ -2596,55 +2607,28 @@ mod tests {
     }
 
     // Condition 11 copy constraints: every slot reuses the `ak` and `nk` cells of
-    // condition 5 (the signed note's key). A note owned by another key fails
-    // condition 11 even with that key's own `rivk` and with condition 10 (Merkle
-    // path) skipped (v=0 dummy note).
+    // condition 5. The fixtures differ only in the key that received the real
+    // note, witnessed with that key's own `rivk`.
     #[test]
     #[ignore = "long-running Halo2 circuit test; run with `cargo test -- --ignored`"]
     fn foreign_key_note_fails() {
-        let mut rng = OsRng;
-        let t = make_test_data();
-        let mut circuit = t.circuit;
-        let pi = t.instance.to_halo2_instance();
+        let keystone = NoteValue::from_raw(KEYSTONE_NOTE_VALUE);
 
-        // Build a note from a different key (fvk2) and witness fvk2's own rivk.
-        // The slot still derives CommitIvk(ak1, nk1, rivk2), which is not ivk2,
-        // so [ivk] * g_d_fvk2 ≠ pk_d_fvk2 and condition 11 fails.
-        let sk2 = voting_crypto_deps::random_spending_key(&mut rng);
-        let fvk2: FullViewingKey = (&sk2).into();
-        let addr2 = fvk2.address_at(100u32, Scope::External);
-        let (_, _, dummy_parent) = voting_crypto_deps::dummy_note(&mut rng, None, NoteVersion::V3);
-        let foreign_note = voting_crypto_deps::new_note(
-            addr2,
-            NoteValue::ZERO,
-            voting_crypto_deps::rho_from_nullifier(dummy_parent.nullifier(&fvk2)),
-            NoteVersion::V3,
-            &mut rng,
-        );
+        // A key sharing `ak` and `nk` under another `rivk` verifies.
+        let t = make_test_data_with_overrides(None, keystone, |fvk| {
+            let mut bytes = fvk.to_bytes();
+            bytes[64..].copy_from_slice(&pallas::Scalar::random(&mut OsRng).to_repr());
+            FullViewingKey::from_bytes(&bytes).unwrap()
+        });
+        let prover = MockProver::run(K, &t.circuit, vec![t.instance.to_halo2_instance()]).unwrap();
+        assert_eq!(prover.verify(), Ok(()));
 
-        let imt_provider = SpacedLeafImtProvider::new();
-        let foreign_nf = foreign_note.nullifier(&fvk2);
-        let foreign_imt = imt_provider
-            .non_membership_proof(foreign_nf.circuit_value())
-            .unwrap();
-
-        let dummy_auth_path = [MerkleHashOrchard::empty_leaf(); MERKLE_DEPTH_ORCHARD];
-        // v=0: condition 10 (Merkle root check) is skipped.
-        // Condition 11 still applies to all slots and cannot be bypassed.
-        let foreign_slot = make_note_slot(
-            &foreign_note,
-            &dummy_auth_path,
-            0u32,
-            &foreign_imt,
-            voting_crypto_deps::viewing_randomness(&fvk2, Scope::External),
-        );
-
-        circuit.notes[1] = foreign_slot;
-
-        let prover = MockProver::run(K, &circuit, vec![pi]).unwrap();
-        // Condition 11: ak1 and nk1 are copied from condition 5, so no rivk lets a
-        // foreign note pass.
-        assert!(prover.verify().is_err());
+        // Another key's note fails, whatever `rivk` the slot witnesses.
+        let t = make_test_data_with_overrides(None, keystone, |_| {
+            (&voting_crypto_deps::random_spending_key(&mut OsRng)).into()
+        });
+        let prover = MockProver::run(K, &t.circuit, vec![t.instance.to_halo2_instance()]).unwrap();
+        assert_rejects(prover);
     }
 
     // ----------------------------------------------------------------
