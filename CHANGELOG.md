@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.15.1
+
 ### Added
 
 - `build_delegation_bundle_with_output_value` builds a delegation whose output
