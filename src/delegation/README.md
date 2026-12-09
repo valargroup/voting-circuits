@@ -17,8 +17,8 @@ more than five notes produce multiple delegation proofs.
 
 **Note value asymmetry:** the builder gives the keystone (signed) note value `1`
 zatoshi, and the circuit requires that exact value, so Keystone-class hardware
-wallets render the spend for user approval. The output (change) note has value
-`0`. See conditions 1 and 6.
+wallets render the spend for user approval. The output note's value is a free
+witness, so wallets can pay the hotkey 1 zatoshi or 0. See conditions 1 and 6.
 
 **Authoritative hash sources:** this README is explanatory. The in-tree source
 of truth for reusable hash preimages is the owning module:
