@@ -55,6 +55,7 @@ in `imt.rs` for delegation-only hashes.
 - Private (output note — condition 6)
    * **g_d_new**: the diversified generator from the output note recipient's address.
    * **pk_d_new**: the diversified transmission key from the output note recipient's address.
+   * **v_new**: the output note's value.
    * **psi_new**: pseudorandom field element for the output note.
    * **rcm_new**: the output note commitment trapdoor.
 
@@ -177,8 +178,7 @@ Where:
 - **v_signed**: the keystone note value. The circuit requires exactly 1
   zatoshi. Hardware wallets such as Keystone do not render zero-value spends,
   so this constraint ensures the spend is surfaced for user approval. Contrast
-  condition 6, which uses value 0 for the *output* (change) note; the asymmetry
-  is intentional.
+  condition 6, which leaves the *output* note's value free.
 - **rho_signed**: the nullifier of the note that was spent to create this note. Bound by condition 3.
 - **psi_signed**: pseudorandom field element from `rseed` and `rho`.
 - **cm_signed**: the witnessed note commitment. The circuit recomputes NoteCommit and enforces strict equality.
@@ -289,7 +289,7 @@ Where:
 Purpose: prove the output note's commitment is correctly constructed, with its `rho` chained from the signed note's nullifier. Creates a cryptographic link between spending the signed note and creating the output note.
 
 ```
-ExtractP(NoteCommit_rcm_new(repr(g_d_new), repr(pk_d_new), 0, rho_new, psi_new)) in {cmx_new, bottom}
+ExtractP(NoteCommit_rcm_new(repr(g_d_new), repr(pk_d_new), v_new, rho_new, psi_new)) in {cmx_new, bottom}
 where rho_new = nf_signed mod q_P
 ```
 
@@ -297,7 +297,7 @@ Where:
 - **rcm_new**: the output note commitment trapdoor.
 - **repr(g_d_new)**: the diversified base point from the output note recipient's address.
 - **repr(pk_d_new)**: the diversified transmission key from the output note recipient's address.
-- **0**: the note value is hardcoded to zero.
+- **v_new**: the output note's value, a free witness. It carries no voting weight. Wallets pay the hotkey 1 zatoshi so hardware wallets that hide zero-value outputs still show it; earlier wallets paid 0. Both verify under the same key.
 - **rho_new**: set to `nf_signed` — the nullifier derived in condition 2. Enforced in-circuit by reusing the same cell.
 - **psi_new**: pseudorandom field element derived from `rseed_new` and `rho_new`.
 - **cmx_new**: the public input. `ExtractP` extracts the x-coordinate of the commitment point.

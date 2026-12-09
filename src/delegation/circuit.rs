@@ -414,6 +414,7 @@ pub struct Circuit {
     pk_d_new: Value<DiversifiedTransmissionKey>,
     psi_new: Value<pallas::Base>,
     rcm_new: Value<pallas::Scalar>,
+    v_new: Value<NoteValue>,
     // Per-note slots (conditions 9–14).
     notes: [NoteSlotWitness; 5],
     // Gov commitment blinding factor (condition 7).
@@ -472,6 +473,7 @@ impl Circuit {
         ));
         self.psi_new = Value::known(psi_new);
         self.rcm_new = Value::known(rcm_new);
+        self.v_new = Value::known(output_note.value());
         self
     }
 
@@ -1232,7 +1234,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
 
         // Output note commitment integrity (condition 6).
         //
-        // ExtractP(NoteCommit_rcm_new(repr(g_d_new), repr(pk_d_new), 0,
+        // ExtractP(NoteCommit_rcm_new(repr(g_d_new), repr(pk_d_new), v_new,
         //          rho_new, psi_new)) ∈ {cmx_new, ⊥}
         //
         // where rho_new = nf_signed (the nullifier derived in condition 2).
@@ -1277,19 +1279,19 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 self.rcm_new.as_ref().copied(),
             )?;
 
-            // The output note's value is always 0.
-            // Zero is enforced transitively: v_new feeds into NoteCommit -> cm_new,
-            // whose x-coordinate is constrained to the CMX_NEW_PUBLIC_OFFSET public input.
-            // Any non-zero value would produce a different cmx, breaking the proof.
+            // v_new is a free witness, bound only through cm_new to cmx_new, so
+            // the statement accepts any output value. The output carries no
+            // voting weight. A nonzero value only lets hardware wallets show it.
             let v_new = assign_free_advice(
-                layouter.namespace(|| "v_new = 0"),
+                layouter.namespace(|| "witness v_new"),
                 config.advices[0],
-                Value::known(voting_crypto_deps::note_value_witness(NoteValue::ZERO)),
+                self.v_new.map(voting_crypto_deps::note_value_witness),
             )?;
 
             // Compute NoteCommit for the output note using the second chip pair.
             let cm_new = note_commit(
-                layouter.namespace(|| "NoteCommit_rcm_new(g_d_new, pk_d_new, 0, rho_new, psi_new)"),
+                layouter
+                    .namespace(|| "NoteCommit_rcm_new(g_d_new, pk_d_new, v_new, rho_new, psi_new)"),
                 config.sinsemilla_chip_2(),
                 config.ecc_chip(),
                 config.note_commit_chip_new(),

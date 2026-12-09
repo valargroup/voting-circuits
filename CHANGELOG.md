@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- `build_delegation_bundle_with_output_value` builds a delegation whose output
+  pays the voting hotkey a chosen value. Ledger's Zcash app 3.11.1 and later
+  hide zero-value outputs, so a TX1 paying the hotkey 0 zatoshi has nothing to
+  review. The output value was already a free witness, so the delegation
+  verifying key is unchanged and proofs paying 0 or 1 zatoshi verify under the
+  same key. `build_delegation_bundle` still pays 0.
+
 ## v0.15.0
 
 ### Changed

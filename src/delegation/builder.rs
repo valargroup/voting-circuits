@@ -721,6 +721,43 @@ pub fn build_delegation_bundle(
     rng: &mut (impl Rng + CryptoRng),
     precomputed: Option<&PrecomputedRandomness>,
 ) -> Result<DelegationBundle, DelegationBuildError> {
+    build_delegation_bundle_with_output_value(
+        real_notes,
+        fvk,
+        alpha,
+        output_recipient,
+        NoteValue::ZERO,
+        vote_round_id,
+        nc_root,
+        van_comm_rand,
+        imt_provider,
+        rng,
+        precomputed,
+    )
+}
+
+/// Builds a delegation bundle whose output note pays `output_value` to
+/// `output_recipient`.
+///
+/// Otherwise identical to [`build_delegation_bundle`], which pays zero; see it
+/// for the other arguments, the caller contract and the errors. The statement
+/// leaves the output value free, so bundles from either function prove and
+/// verify under the same keys. The value must match the output note the
+/// wallet put in the signed transaction, or the proof's `cmx_new` won't match
+/// that transaction's output.
+pub fn build_delegation_bundle_with_output_value(
+    real_notes: Vec<RealNoteInput>,
+    fvk: &FullViewingKey,
+    alpha: pallas::Scalar,
+    output_recipient: voting_crypto_deps::orchard::Address,
+    output_value: NoteValue,
+    vote_round_id: pallas::Base,
+    nc_root: pallas::Base,
+    van_comm_rand: pallas::Base,
+    imt_provider: &impl ImtProvider,
+    rng: &mut (impl Rng + CryptoRng),
+    precomputed: Option<&PrecomputedRandomness>,
+) -> Result<DelegationBundle, DelegationBuildError> {
     // The circuit exposes a fixed MAX_REAL_NOTES shape; callers split larger
     // wallets into multiple delegation proofs rather than changing the VK.
     let n_real = real_notes.len();
@@ -901,7 +938,7 @@ pub fn build_delegation_bundle(
             .ok_or(DelegationBuildError::InvalidPrecomputedRseed { location })?;
         Note::from_parts(
             output_recipient,
-            NoteValue::ZERO,
+            output_value,
             output_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -911,7 +948,7 @@ pub fn build_delegation_bundle(
     } else {
         voting_crypto_deps::new_note(
             output_recipient,
-            NoteValue::ZERO,
+            output_value,
             output_rho,
             DELEGATION_NOTE_VERSION,
             &mut *rng,
