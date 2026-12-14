@@ -213,7 +213,9 @@ pub fn verify_delegation_proof(proof: &[u8], instance: &Instance) -> Result<(), 
 #[cfg(test)]
 mod prove_tests {
     use super::*;
-    use crate::delegation::builder::{build_delegation_bundle_with_output_value, RealNoteInput};
+    use crate::delegation::builder::{
+        build_delegation_bundle_with_output_value, DelegationOutputValue, RealNoteInput,
+    };
     use crate::delegation::imt::{ImtProvider, SpacedLeafImtProvider};
     use crate::ff::{Field, PrimeField};
     use crate::rand::rngs::OsRng;
@@ -297,11 +299,11 @@ mod prove_tests {
     #[test]
     #[ignore = "long-running real proof roundtrip; run with `cargo test -- --ignored`"]
     fn real_proof_roundtrip() {
-        real_proof_roundtrip_paying(NoteValue::ZERO);
+        real_proof_roundtrip_paying(DelegationOutputValue::Zero);
     }
 
     /// Proves and verifies a one-note bundle whose output pays `output_value`.
-    fn real_proof_roundtrip_paying(output_value: NoteValue) {
+    fn real_proof_roundtrip_paying(output_value: DelegationOutputValue) {
         let mut rng = OsRng;
         let sk = voting_crypto_deps::random_spending_key(&mut rng);
         let fvk: FullViewingKey = (&sk).into();
@@ -408,7 +410,7 @@ mod prove_tests {
                 );
                 // Wallets pay the hotkey 1 zatoshi so hardware signers show
                 // the output. The pinned key must accept that proof.
-                real_proof_roundtrip_paying(NoteValue::from_raw(1));
+                real_proof_roundtrip_paying(DelegationOutputValue::OneZatoshi);
             });
     }
 }
