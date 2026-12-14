@@ -103,6 +103,29 @@ pub struct RealNoteInput {
     pub scope: Scope,
 }
 
+/// The value a delegation's output note pays the voting hotkey.
+///
+/// The statement leaves this value free, so both variants prove and verify
+/// under the same keys. It must match the output in the signed transaction,
+/// or the proof's `cmx_new` won't match that transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelegationOutputValue {
+    /// Pays 0 zatoshi, as wallets did before Ledger needed a visible output.
+    Zero,
+    /// Pays 1 zatoshi, so hardware wallets that hide zero-value outputs show it.
+    OneZatoshi,
+}
+
+impl DelegationOutputValue {
+    /// Returns the output value in zatoshi.
+    pub const fn zatoshi(self) -> u64 {
+        match self {
+            Self::Zero => 0,
+            Self::OneZatoshi => 1,
+        }
+    }
+}
+
 /// Complete delegation bundle: a single circuit proving all 14 conditions.
 #[derive(Debug)]
 pub struct DelegationBundle {
@@ -721,6 +744,41 @@ pub fn build_delegation_bundle(
     rng: &mut (impl Rng + CryptoRng),
     precomputed: Option<&PrecomputedRandomness>,
 ) -> Result<DelegationBundle, DelegationBuildError> {
+    build_delegation_bundle_with_output_value(
+        real_notes,
+        fvk,
+        alpha,
+        output_recipient,
+        DelegationOutputValue::Zero,
+        vote_round_id,
+        nc_root,
+        van_comm_rand,
+        imt_provider,
+        rng,
+        precomputed,
+    )
+}
+
+/// Builds a delegation bundle whose output note pays `output_value` to
+/// `output_recipient`.
+///
+/// Otherwise identical to [`build_delegation_bundle`], which pays zero; see it
+/// for the other arguments, the caller contract and the errors. See
+/// [`DelegationOutputValue`] for how the value must match the signed
+/// transaction.
+pub fn build_delegation_bundle_with_output_value(
+    real_notes: Vec<RealNoteInput>,
+    fvk: &FullViewingKey,
+    alpha: pallas::Scalar,
+    output_recipient: voting_crypto_deps::orchard::Address,
+    output_value: DelegationOutputValue,
+    vote_round_id: pallas::Base,
+    nc_root: pallas::Base,
+    van_comm_rand: pallas::Base,
+    imt_provider: &impl ImtProvider,
+    rng: &mut (impl Rng + CryptoRng),
+    precomputed: Option<&PrecomputedRandomness>,
+) -> Result<DelegationBundle, DelegationBuildError> {
     // The circuit exposes a fixed MAX_REAL_NOTES shape; callers split larger
     // wallets into multiple delegation proofs rather than changing the VK.
     let n_real = real_notes.len();
@@ -901,7 +959,7 @@ pub fn build_delegation_bundle(
             .ok_or(DelegationBuildError::InvalidPrecomputedRseed { location })?;
         Note::from_parts(
             output_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(output_value.zatoshi()),
             output_rho,
             rseed,
             DELEGATION_NOTE_VERSION,
@@ -911,7 +969,7 @@ pub fn build_delegation_bundle(
     } else {
         voting_crypto_deps::new_note(
             output_recipient,
-            NoteValue::ZERO,
+            NoteValue::from_raw(output_value.zatoshi()),
             output_rho,
             DELEGATION_NOTE_VERSION,
             &mut *rng,
