@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.6.0
+
+### Changed
+
+- The default backend now uses Common 7.0.0 from crates.io.
+  Applications passing Orchard or Halo2 values across crates must update
+  those crates together. Wallet integrations can use `zakura-wallet-lib
+  0.2.0-rc.2`. The LRZ backend and circuit constraints are unchanged.
+
 ## v0.5.0
 
 ### Changed
