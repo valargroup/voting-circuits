@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.16.1-rc.1 (2026-12-15)
+
+### Changed
+
+- The default backend uses Common 7.0.1-rc.1 through
+  `voting-crypto-deps 0.6.1-rc.1`.
+  Wallets sharing Orchard and Halo2 types must use the same Common release.
+  Circuit constraints and the LRZ backend are unchanged.
+
 ## v0.16.0
 
 ### Changed
