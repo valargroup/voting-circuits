@@ -49,7 +49,6 @@ witness encodings. This facade decodes those encodings at the circuit boundary;
 application voting policy remains in voting-circuits. LRZ retains its own native
 accessors behind the same facade functions.
 
-Version 0.6 selects the published Common 7.0.0 family. Applications exchanging
-Orchard values with wallet-libraries must use that same registry family;
-`zakura-wallet-lib 0.2.0-rc.2` allows Common 7.0.0. Do not mix these types with
-the Common 5 types exposed by facade 0.5.
+Version 0.6.1-rc.1 selects the published Common 7.0.1-rc.1 family.
+Applications exchanging Orchard values with wallet-libraries must use the
+same Common release candidate.

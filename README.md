@@ -115,8 +115,9 @@ Reusable halo2 gadgets that appear in more than one circuit:
 
 The default backend uses Zakura Orchard's `circuit-composition` interface,
 including typed witness adapters and selected Halo2 components. Its Common
-packages are pinned together to the published `7.0.0` release. Wallet consumers sharing Orchard types can use
-`zakura-wallet-lib 0.2.0-rc.2` with this Common family. The opt-in LRZ backend
+packages are pinned together to the published `7.0.1-rc.1` release candidate.
+Wallet consumers sharing Orchard types must select the same Common version.
+The opt-in LRZ backend
 uses crates.io `orchard 0.16` with its
 `circuit` and `unstable-voting-circuits` features. The
 delegation bundle builder requires Ironwood V3 notes and constructs its
