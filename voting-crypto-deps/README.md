@@ -49,6 +49,6 @@ witness encodings. This facade decodes those encodings at the circuit boundary;
 application voting policy remains in voting-circuits. LRZ retains its own native
 accessors behind the same facade functions.
 
-Version 0.6.1-rc.1 selects the published Common 7.0.1-rc.1 family.
+Version 0.6.1-rc.2 selects the published Common 7.0.1-rc.3 family.
 Applications exchanging Orchard values with wallet-libraries must use the
 same Common release candidate.

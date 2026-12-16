@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.16.1-rc.2 (2026-12-16)
+
+### Changed
+
+- Use Common 7.0.1-rc.3 through `voting-crypto-deps 0.6.1-rc.2` so wallets
+  and circuits share Orchard and Halo2 types. Circuit constraints are unchanged.
+
 ## v0.16.1-rc.1 (2026-12-15)
 
 ### Changed
