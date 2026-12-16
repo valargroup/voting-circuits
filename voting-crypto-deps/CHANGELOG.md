@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.6.1-rc.2 (2026-12-16)
+
+### Changed
+
+- Pin the default voting backend to Common 7.0.1-rc.3. The LRZ backend is unchanged.
+
 ## v0.6.1-rc.1 (2026-12-15)
 
 ### Changed
