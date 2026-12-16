@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.6.1-rc.2 (2026-12-15)
+
+### Changed
+
+- The default backend uses Common 7.0.1-rc.2, matching wallet 0.2.0-rc.6.
+  Circuit constraints and the LRZ backend are unchanged.
+
 ## v0.6.1-rc.1 (2026-12-15)
 
 ### Changed
