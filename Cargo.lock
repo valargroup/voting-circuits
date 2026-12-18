@@ -1842,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "voting-circuits"
-version = "0.16.1-rc.2"
+version = "0.16.1-rc.3"
 dependencies = [
  "blake2b_simd",
  "criterion",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "voting-crypto-deps"
-version = "0.6.1-rc.2"
+version = "0.6.1-rc.3"
 dependencies = [
  "halo2_gadgets 0.6.0",
  "halo2_poseidon 0.2.0",

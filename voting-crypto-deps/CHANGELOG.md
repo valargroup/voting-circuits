@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.6.1-rc.3 (2026-12-18)
+
+### Changed
+
+- Coordinate the release with voting circuits 0.16.1-rc.3. The default backend
+  still uses Common 7.0.1-rc.3 and the LRZ backend is unchanged.
+
 ## v0.6.1-rc.2 (2026-12-16)
 
 ### Changed

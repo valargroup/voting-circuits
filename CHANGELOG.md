@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.16.1-rc.3 (2026-12-18)
+
+### Changed
+
+- Align with `voting-crypto-deps 0.6.1-rc.3` for the wallet libraries 0.2.0-rc.10
+  release. Circuit constraints and verifying keys are unchanged.
+
 ## v0.16.1-rc.2 (2026-12-16)
 
 ### Changed
