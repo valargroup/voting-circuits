@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Add the unpublished `bonsai-vote` and `bonsai-vote-circuit` crates: a Hinoki
+  proof that delegates the exact balance of one address on a round's Bonsai
+  address list. The existing circuits and verifying keys are unchanged.
+- Add `delegation::{bonsai_address_list_leaf, bonsai_governance_nullifier,
+  BONSAI_NK_PERSONALIZATION}`, the domain separators those crates use.
+
 ## v0.16.1-rc.3 (2026-12-18)
 
 ### Changed

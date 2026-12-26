@@ -42,6 +42,9 @@ pub const VOTE_PRF_DOMAIN_REMAINDER: u8 = 0x03;
 /// PRF domain for single-share vote-proof El Gamal encryption randomness.
 pub const VOTE_PRF_DOMAIN_ELGAMAL_SINGLE_SHARE: u8 = 0x04;
 
+/// Blake2s-256 personalization for the Bonsai nullifier key. Used by the `bonsai/` workspace.
+pub const BONSAI_NK_PERSONALIZATION: &[u8; 8] = b"ZVoteNk1";
+
 /// Encodes a short ASCII tag as a canonical Pallas base-field element.
 ///
 /// The 31-byte length limit leaves the high byte zero, which makes the
@@ -70,6 +73,16 @@ pub fn governance_authorization() -> pallas::Base {
 /// Domain tag for ZKP #3 share nullifiers.
 pub fn share_spend() -> pallas::Base {
     string_domain_tag(b"share spend")
+}
+
+/// Domain tag for a leaf of a round's Bonsai address list. Used by the `bonsai/` workspace.
+pub fn bonsai_address_list_leaf() -> pallas::Base {
+    string_domain_tag(b"bonsai address list leaf")
+}
+
+/// Domain tag for Bonsai governance nullifiers. Used by the `bonsai/` workspace.
+pub fn bonsai_governance_nullifier() -> pallas::Base {
+    string_domain_tag(b"bonsai governance nullifier")
 }
 
 #[cfg(test)]
@@ -108,6 +121,16 @@ mod tests {
             b"governance authorization",
         );
         assert_string_tag("share spend", share_spend(), b"share spend");
+        assert_string_tag(
+            "bonsai address list leaf",
+            bonsai_address_list_leaf(),
+            b"bonsai address list leaf",
+        );
+        assert_string_tag(
+            "bonsai governance nullifier",
+            bonsai_governance_nullifier(),
+            b"bonsai governance nullifier",
+        );
     }
 
     #[test]
@@ -121,6 +144,11 @@ mod tests {
     }
 
     #[test]
+    fn bonsai_nk_personalization_is_pinned() {
+        assert_eq!(BONSAI_NK_PERSONALIZATION, b"ZVoteNk1");
+    }
+
+    #[test]
     fn protocol_domain_tags_are_distinct() {
         let tags = [
             ("van commitment", pallas::Base::from(DOMAIN_VAN)),
@@ -128,6 +156,8 @@ mod tests {
             ("vote authority spend", vote_authority_spend()),
             ("governance authorization", governance_authorization()),
             ("share spend", share_spend()),
+            ("bonsai address list leaf", bonsai_address_list_leaf()),
+            ("bonsai governance nullifier", bonsai_governance_nullifier()),
         ];
 
         for (i, (left_name, left)) in tags.iter().enumerate() {

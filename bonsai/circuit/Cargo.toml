@@ -1,0 +1,34 @@
+[package]
+name = "bonsai-vote-circuit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Hinoki circuit for the 9 conditions of the Bonsai delegation proof"
+
+[dependencies]
+ff = { version = "0.14", default-features = false, features = ["std"] }
+halo2_gadgets = { package = "zakura-halo2-gadgets", version = "=8.0.0-alpha.5", default-features = false, features = ["std", "unstable-hinoki-temporary-products"] }
+halo2_proofs = { package = "zakura-halo2-proofs", version = "=8.0.0-alpha.5", default-features = false, features = ["multicore", "unstable-hinoki"] }
+hinoki = { package = "zakura-hinoki", version = "=0.2.0" }
+pasta_curves = { package = "zakura-pasta-curves", version = "=8.0.0-alpha.5" }
+zpq-blake2-160 = { version = "=0.4.0", default-features = false }
+
+[dev-dependencies]
+bonsai-vote = { path = ".." }
+bonsai_050 = { package = "zpq-blake2-160", version = "=0.5.0-alpha.1" }
+blake2b_simd = { version = "1", default-features = false }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+hex = "0.4"
+valar_pasta = { package = "zakura-pasta-curves", version = "=7.0.1-rc.3" }
+vote-commitment-tree = "=0.10.1-rc.3"
+voting-circuits = { path = "../.." }
+voting-crypto-deps = { path = "../../voting-crypto-deps" }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "delegation"
+harness = false
