@@ -22,6 +22,8 @@ Ironwood Notes ──► Delegation (ZKP 1) ──► Vote Authority Notes (VANs
 2. [**Vote Proof**](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp2-vote-proof) spends a VAN to cast a vote, producing El Gamal-encrypted shares and a vote commitment.
 3. [**Share Reveal**](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp3-vote-reveal-proof) opens a single encrypted share and proves it belongs to a registered vote commitment.
 
+**Bonsai Delegation** ([`bonsai/`](bonsai/circuit/README.md), experimental) is a second ZKP #1. It proves the balance of one Bonsai (post-quantum transparent) address on a public list and mints the same VANs.
+
 ## Usage
 
 This crate is the circuit-only side. Wallets typically don't call it directly; they consume the higher-level [`zcash_voting`](https://github.com/valargroup/zcash_voting) crate which wraps proof generation, hotkey derivation, share construction, and the HTTP wire format.
@@ -87,6 +89,10 @@ src/
 
 benches/
 └── delegation.rs                 # Criterion benchmarks for delegation proving
+
+bonsai/                           # Separate workspace: ZKP #1 for Bonsai addresses (experimental)
+├── src/                          #   Bonsai key, address list and VAN hashes in plain Rust
+└── circuit/                      #   9-condition Hinoki circuit, prove / verify helpers
 ```
 
 ### Shared gadgets (`circuit/`)
@@ -110,6 +116,7 @@ Reusable halo2 gadgets that appear in more than one circuit:
 | Delegation | 12 | 4 096 | 15 | [ZKP #1](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp1-delegation-proof) |
 | Vote Proof | 11 | 2 048 | 12 | [ZKP #2](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp2-vote-proof) |
 | Share Reveal | 10 | 1 024 | 5 | [ZKP #3](https://valargroup.gitbook.io/shielded-vote-docs/zkp-specifications/zkp3-vote-reveal-proof) |
+| Bonsai Delegation | 11 | 2 048 | 9 | [bonsai/circuit](bonsai/circuit/README.md) |
 
 ## Dependency on Orchard
 

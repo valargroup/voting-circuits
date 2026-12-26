@@ -14,6 +14,9 @@ mod prove;
 /// Signed-note value used for hardware-wallet display.
 const KEYSTONE_NOTE_VALUE: u64 = 1;
 
+pub use crate::domain_tags::{
+    bonsai_address_list_leaf, bonsai_governance_nullifier, BONSAI_NK_PERSONALIZATION,
+};
 pub use builder::{
     build_delegation_bundle, build_delegation_bundle_with_output_value,
     synthetic_padding_note_parts, DelegationBuildError, DelegationBundle, DelegationOutputValue,

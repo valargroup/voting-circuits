@@ -1,0 +1,32 @@
+[package]
+name = "bonsai-vote"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Bonsai keys, address lists and nullifiers for the Bonsai delegation proof, in plain Rust"
+
+[dependencies]
+blake2b_simd = { version = "1", default-features = false }
+blake2s_simd = { version = "1", default-features = false }
+ff = { version = "0.14", default-features = false, features = ["std"] }
+halo2_poseidon = { package = "zakura-halo2-poseidon", version = "=8.0.0-alpha.5" }
+imt-tree = "=0.9.1-rc.3"
+pasta_curves = { package = "zakura-pasta-curves", version = "=8.0.0-alpha.5" }
+pasta_curves_7 = { package = "zakura-pasta-curves", version = "=7.0.1-rc.3" }
+voting-circuits = { path = ".." }
+zakura-transparent = { version = "=7.0.1-rc.3", default-features = false }
+zpq-blake2-160 = { version = "=0.4.0", default-features = false }
+
+[dev-dependencies]
+bonsai_050 = { package = "zpq-blake2-160", version = "=0.5.0-alpha.1" }
+hex = "0.4"
+vote-commitment-tree = "=0.10.1-rc.3"
+# Default features add the signer, which the tests make keys with.
+zpq-blake2-160 = "=0.4.0"
+
+# A separate workspace and lock file, because Hinoki needs Zakura 8 and the root package is on 7.
+[workspace]
+resolver = "2"
+members = ["circuit"]
