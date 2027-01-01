@@ -431,6 +431,14 @@ pub struct Circuit {
 }
 
 impl Circuit {
+    /// Change only the TX1 receiver witness while retaining the signed note.
+    #[cfg(test)]
+    pub(super) fn with_tx1_receiver_for_testing(mut self, key: &FullViewingKey) -> Self {
+        self.rivk_original =
+            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::External));
+        self
+    }
+
     /// The real notes and padding use the receiving account. The signed note
     /// retains its own receiver. Both derive from the same constrained ak and nk.
     pub(super) fn with_note_key(mut self, key: &FullViewingKey) -> Self {
@@ -934,8 +942,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         // ivk_signed = ⊥ or pk_d_signed = [ivk_signed] * g_d_signed where ivk_signed = CommitIvk_rivk_original(ExtractP(ak_P), nk).
         // The ⊥ case is handled internally by CommitDomain::short_commit.
         //
-        // Save ak cell before prove_address_ownership consumes it — we need it
-        // again below for both voting note scopes.
+        // Reuse the constrained TX1 account keys for both voting note scopes.
         let ak = ak_P.extract_p().inner().clone();
         let ak_for_internal = ak.clone();
         let rivk_original = ScalarFixed::new(
@@ -957,8 +964,8 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             &pk_d_signed,
         )?;
 
-        // The switch changes the receiving key. This binds the note slots
-        // to the TX1 account without asserting when a key switch occurred.
+        // The voting receiver has its own randomness. These constraints do
+        // not establish whether a key switch occurred.
         let ivk_cell = {
             use voting_crypto_deps::composition::commit_ivk;
             let rivk_switched = ScalarFixed::new(
@@ -2712,9 +2719,8 @@ mod tests {
         let mut circuit = t.circuit;
         let pi = t.instance.to_halo2_instance();
 
-        // Build a note from a different key (fvk2). The circuit derives ivk1 in
-        // condition 5 (from fvk1, the signed note's key) and the copy constraint
-        // propagates ivk1 into every condition 11 per-note ownership check.
+        // The fixture uses fvk1 for its voting notes. Condition 11 copies
+        // the external voting IVK from condition 5 for this external slot.
         // For this foreign slot: [ivk1] * g_d_fvk2 ≠ pk_d_fvk2, so condition 11 fails.
         let sk2 = voting_crypto_deps::random_spending_key(&mut rng);
         let fvk2: FullViewingKey = (&sk2).into();

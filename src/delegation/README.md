@@ -270,7 +270,24 @@ pk_d_signed = [ivk_signed] * g_d_signed
 
 Without address integrity, the nullifier integrity proves "I know (nk, rho, psi, cm) that produce this nullifier" and "I know ak such that rk = ak + [alpha] * G", but nothing ties ak to nk. A malicious prover could supply their own `ak` and someone else's `nk`.
 
-All three derivations reuse the same constrained ak and nk. The device recognizes the original TX1 receiver while the wallet selects switched receipts and change. The proof does not establish that a key switch occurred or that the randomness came from a particular switch. The wallet applies that selection policy.
+All three derivations reuse the same constrained `ak` and `nk`. The device recognizes
+the original TX1 receiver while the wallet selects switched receipts and change.
+The circuit checks each note against its selected scope. The two voting scopes
+have independent randomness witnesses. Using a single switched full viewing key
+for both scopes and deriving change from it are wallet policies. The proof
+establishes neither that a switch occurred nor how the randomness was derived.
+
+**Voting authority and threat model.** This prototype assigns delegation to the
+account's preserved RedPallas authority so existing devices can authorize TX1
+without changing their signing flow. The verifier checks the signature under
+the randomized key bound to `ak` by condition 4. The proof binds the counted
+notes to the same `ak` and `nk`. Together these authorize delegation without
+requiring possession of the Bonsai key used to spend switched funds. A party
+with RedPallas signing authority and the required viewing material and note
+witnesses can therefore delegate even if it cannot spend those funds. This
+trade-off is acceptable only if voting rights follow the preserved account
+authority. Require independent protocol review and explicit approval of that
+policy before releasing the new delegation verifying key.
 
 The `ivk = ⊥` case is handled internally by `CommitDomain::short_commit`: incomplete addition allows the identity to occur, and synthesis detects this edge case and aborts proof creation. No explicit conditional is needed in the circuit.
 

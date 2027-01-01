@@ -391,6 +391,8 @@ fn derive_synthetic_padding_note(
 /// Padding slots are not Orchard diversified addresses: `g_d_pad` is
 /// hash-to-curve under [`PADDING_PERSONALIZATION`] (domain-separated from
 /// Orchard's `DiversifyHash`) and `pk_d_pad = [ivk_external] * g_d_pad`.
+/// Pass the voting notes' full viewing key as `fvk`. When TX1 uses a different
+/// receiver, its key produces padding commitments that disagree with the proof.
 /// Callers must supply the same `slot_index`, `rho`, and `rseed` the
 /// delegation builder will see during proving (e.g. via
 /// [`PaddedNoteData`]) so the off-circuit `cmx`/`nullifier` agree with
@@ -1300,7 +1302,6 @@ mod tests {
         )
     }
 
-    /// Helper: build a bundle with explicit scopes.
     #[test]
     fn split_receiver_binding() {
         let values = &[13_000_000, 13_000_000];
@@ -1321,6 +1322,16 @@ mod tests {
         let switched = FullViewingKey::from_bytes(&bytes).unwrap();
         let (inputs, nc_root) = make_real_note_inputs(&switched, values, scopes, &imt, &mut rng);
 
+        let (first_padding, rho, rseed) = precomputed_padding_note(&mut rng);
+        let precomputed = PrecomputedRandomness {
+            padded_notes: vec![
+                first_padding,
+                make_valid_padded_note_data(&mut rng),
+                make_valid_padded_note_data(&mut rng),
+            ],
+            rseed_signed: [1; 32],
+            rseed_output: [2; 32],
+        };
         let bundle = build_delegation_bundle(
             inputs,
             &fvk,
@@ -1331,14 +1342,42 @@ mod tests {
             van_comm_rand,
             &imt,
             &mut rng,
-            None,
+            Some(&precomputed),
         )
         .unwrap();
 
         assert_delegation_output_shape(&bundle);
         verify_bundle(&bundle);
-        // Keep the public inputs and notes, but substitute a different receiver witness.
+        // Pin the helper used before signing to the builder's first padding slot.
+        let slot = values.len();
+        let parts = synthetic_padding_note_parts(&switched, slot, rho, rseed).unwrap();
+        let original = synthetic_padding_note_parts(&fvk, slot, rho, rseed).unwrap();
+        assert_ne!(parts.cmx, original.cmx);
+        assert_known(&bundle.circuit.notes_for_testing()[slot].cm, |cm| {
+            cm.coordinates().unwrap().x().to_repr() == parts.cmx
+        });
+        let nk = voting_crypto_deps::nullifier_key(&switched).circuit_value();
+        let nf = pallas::Base::from_repr(parts.nullifier).unwrap();
+        assert_eq!(
+            bundle.instance.gov_null[slot],
+            gov_null_hash(nk, bundle.instance.dom, nf)
+        );
+
+        // The original TX1 address must still match its own receiver witness.
         let pi = bundle.instance.to_halo2_instance();
+        let wrong_tx1 = bundle
+            .circuit
+            .clone()
+            .with_tx1_receiver_for_testing(&switched);
+        assert!(
+            MockProver::run(K, &wrong_tx1, vec![pi.clone()])
+                .unwrap()
+                .verify()
+                .is_err(),
+            "the switched IVK must not validate the original TX1 address"
+        );
+
+        // Keep the public inputs and notes, but substitute a different receiver witness.
         let wrong = bundle.circuit.with_note_key(&fvk);
         assert!(MockProver::run(K, &wrong, vec![pi])
             .unwrap()
@@ -1362,6 +1401,42 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn split_receiver_binding_rejects_foreign_notes_in_circuit() {
+        let mut rng = OsRng;
+        let account = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let foreign = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let imt = SpacedLeafImtProvider::new();
+        let (mut inputs, root) =
+            make_real_note_inputs(&foreign, &[13_000_000], &[Scope::External], &imt, &mut rng);
+        // Keep the foreign recipient, commitment and authenticated path. Supply
+        // the signing account's ak and nk with the foreign receiver randomness.
+        // Match the IMT witness to the nullifier the circuit will derive so
+        // non-membership cannot account for rejection.
+        let mut claimed = account.to_bytes();
+        claimed[64..].copy_from_slice(&foreign.to_bytes()[64..]);
+        inputs[0].fvk = FullViewingKey::from_bytes(&claimed).unwrap();
+        let nf = inputs[0].note.nullifier(&account);
+        inputs[0].imt_proof = imt.non_membership_proof(nf.circuit_value()).unwrap();
+        let bundle = build_delegation_bundle(
+            inputs,
+            &account,
+            pallas::Scalar::random(&mut rng),
+            account.address_at(1u32, Scope::External),
+            pallas::Base::random(&mut rng),
+            root,
+            pallas::Base::random(&mut rng),
+            &imt,
+            &mut rng,
+            None,
+        )
+        .expect("the fixture must reach circuit verification");
+        let pi = bundle.instance.to_halo2_instance();
+        let prover = MockProver::run(K, &bundle.circuit, vec![pi]).unwrap();
+        assert!(prover.verify().is_err(), "foreign voting note was accepted");
+    }
+
+    /// Helper: build a bundle with explicit scopes.
     fn build_bundle(values: &[u64], scopes: &[Scope]) -> DelegationBundle {
         assert_eq!(values.len(), scopes.len());
         let mut rng = OsRng;
