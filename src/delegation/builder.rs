@@ -120,7 +120,11 @@ impl std::fmt::Debug for DelegationReceivers<'_> {
 impl<'a> DelegationReceivers<'a> {
     /// Plan receivers before signing, in the same note order used for proving.
     /// All keys must share the TX1 account's spend validating and nullifier keys.
-    /// A third distinct receiver requires another bundle.
+    ///
+    /// Returns [`DelegationBuildError::InvalidNoteCount`] outside 1–5 notes and
+    /// [`DelegationBuildError::InconsistentAccount`] for a different account.
+    /// On [`DelegationBuildError::TooManyReceivers`], split the notes into
+    /// bundles of at most two receivers each before signing.
     pub fn new(
         tx1: &FullViewingKey,
         notes: &[(&'a FullViewingKey, Scope)],
@@ -176,6 +180,15 @@ impl<'a> DelegationReceivers<'a> {
     /// Derive signing-time padding with the same receiver the prover uses.
     /// Single-key bundles use the external receiver. Mixed-key bundles use
     /// the first note's receiver, including its actual scope.
+    ///
+    /// Use the absolute zero-based slot in the five-note bundle, starting at
+    /// the number of real notes. Save this slot's fresh `rho` and `rseed` in
+    /// [`PrecomputedRandomness::padded_notes`] in slot order. Proving must
+    /// reuse the same note order and randomness to match the signed transaction.
+    ///
+    /// As with [`synthetic_padding_note_parts`], slots outside 1–4 return
+    /// [`DelegationBuildError::InvalidPaddingSlotIndex`]. Invalid padding
+    /// points, commitments or nullifiers return the corresponding build error.
     pub fn synthetic_padding_note_parts(
         &self,
         slot_index: usize,
@@ -315,7 +328,7 @@ fn validate_padding_slot_index(slot_index: usize) -> Result<(), DelegationBuildE
 // `g_d_pad` is domain-separated from Orchard's `DiversifyHash`, so the pair is
 // intentionally not a valid `voting_crypto_deps::orchard::Address`. `pk_d_pad = [ivk] * g_d_pad`
 // satisfies condition 11 by construction (callers must pass the first voting ivk,
-// since padding pins `is_internal = false`). Both points are wrapped as
+// since padding pins `use_second_receiver = false`). Both points are wrapped as
 // `NonIdentityPallasPoint` via `non_identity_padding_point` so the invariant fails at
 // the builder rather than at proof time.
 fn padding_points(
@@ -579,7 +592,7 @@ fn build_padding_slot(
         imt_nf_bounds: Value::known(imt_proof.nf_bounds),
         imt_leaf_pos: Value::known(imt_proof.leaf_pos),
         imt_path: Value::known(imt_proof.path),
-        is_internal: Value::known(false),
+        use_second_receiver: Value::known(false),
     };
 
     Ok(PaddingSlot {
@@ -823,7 +836,9 @@ impl std::fmt::Display for PrecomputedRandomnessLocation {
 /// # Errors
 ///
 /// Returns [`DelegationBuildError::UnsupportedNoteVersion`] if any real note is
-/// not V3. Other variants report invalid note counts, malformed precomputed
+/// not V3. [`DelegationBuildError::InconsistentAccount`] indicates a different
+/// account. On [`DelegationBuildError::TooManyReceivers`], split the notes
+/// into bundles of at most two receivers before signing. Other variants report invalid note counts, malformed precomputed
 /// randomness, public-input construction failures, or IMT lookup failures.
 pub fn build_delegation_bundle(
     real_notes: Vec<RealNoteInput>,
@@ -936,7 +951,7 @@ pub fn build_delegation_bundle_with_output_value(
             imt_nf_bounds: Value::known(input.imt_proof.nf_bounds),
             imt_leaf_pos: Value::known(input.imt_proof.leaf_pos),
             imt_path: Value::known(input.imt_proof.path),
-            is_internal: Value::known(DelegationReceivers::matches(
+            use_second_receiver: Value::known(DelegationReceivers::matches(
                 receivers.second,
                 &input.fvk,
                 input.scope,
@@ -1271,7 +1286,7 @@ mod tests {
         assert_known(&padding.witness.imt_path, |actual| {
             *actual == imt_proof.path
         });
-        assert_known(&padding.witness.is_internal, |actual| !*actual);
+        assert_known(&padding.witness.use_second_receiver, |actual| !*actual);
     }
 
     /// Helper: create 1 to `circuit::MAX_REAL_NOTES` real note inputs with a
@@ -1497,6 +1512,88 @@ mod tests {
                 verify_delegation_proof(&proof, &bundle.instance).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn mixed_change_combines_half_ballots_in_either_order() {
+        let mut rng = OsRng;
+        let original = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let other = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let switched = switched_key(&original, &other);
+        let imt = SpacedLeafImtProvider::new();
+        let output = original.address_at(1u32, Scope::External);
+        let round = pallas::Base::random(&mut rng);
+        let blind = pallas::Base::random(&mut rng);
+        let expected = van_commitment_hash(
+            *voting_crypto_deps::diversified_base(&output)
+                .to_affine()
+                .coordinates()
+                .unwrap()
+                .x(),
+            *voting_crypto_deps::transmission_point(&voting_crypto_deps::transmission_key(&output))
+                .to_affine()
+                .coordinates()
+                .unwrap()
+                .x(),
+            pallas::Base::from(1),
+            round,
+            blind,
+        );
+        let mut notes = [(&original, Scope::Internal), (&switched, Scope::Internal)];
+        let pads: Vec<_> = (notes.len()..circuit::MAX_REAL_NOTES)
+            .map(|_| precomputed_padding_note(&mut rng))
+            .collect();
+        let pre = PrecomputedRandomness {
+            padded_notes: pads.iter().map(|(pad, _, _)| pad.clone()).collect(),
+            rseed_signed: [1; 32],
+            rseed_output: [2; 32],
+        };
+        let nk = voting_crypto_deps::nullifier_key(&original).circuit_value();
+        let mut first_padding = Vec::new();
+        for _ in 0..2 {
+            let plan = DelegationReceivers::new(&original, &notes).unwrap();
+            let (inputs, root) = make_receiver_inputs(
+                &notes,
+                &[BALLOT_DIVISOR / 2; 2],
+                DELEGATION_NOTE_VERSION,
+                &imt,
+                &mut rng,
+            );
+            let bundle = build_delegation_bundle(
+                inputs,
+                &original,
+                pallas::Scalar::random(&mut rng),
+                output,
+                round,
+                root,
+                blind,
+                &imt,
+                &mut rng,
+                Some(&pre),
+            )
+            .unwrap();
+            assert_eq!(bundle.instance.van_comm, expected);
+            for (i, (_, rho, seed)) in pads.iter().enumerate() {
+                let slot = notes.len() + i;
+                let parts = plan
+                    .synthetic_padding_note_parts(slot, *rho, *seed)
+                    .unwrap();
+                assert_known(&bundle.circuit.notes_for_testing()[slot].cm, |cm| {
+                    cm.coordinates().unwrap().x().to_repr() == parts.cmx
+                });
+                let nf = pallas::Base::from_repr(parts.nullifier).unwrap();
+                assert_eq!(
+                    bundle.instance.gov_null[slot],
+                    gov_null_hash(nk, bundle.instance.dom, nf)
+                );
+                if i == 0 {
+                    first_padding.push(parts.cmx);
+                }
+            }
+            verify_bundle(&bundle);
+            notes.reverse();
+        }
+        assert_ne!(first_padding[0], first_padding[1]);
     }
 
     #[test]
@@ -2077,7 +2174,7 @@ mod tests {
             },
         );
         assert_known(&padding.witness.v, |actual| *actual == NoteValue::ZERO);
-        assert_known(&padding.witness.is_internal, |actual| !*actual);
+        assert_known(&padding.witness.use_second_receiver, |actual| !*actual);
         assert_known(&padding.witness.imt_nf_bounds, |actual| {
             *actual == imt_proof.nf_bounds
         });
