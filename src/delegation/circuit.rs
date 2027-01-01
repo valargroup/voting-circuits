@@ -32,6 +32,7 @@ use std::vec::Vec;
 use voting_crypto_deps::CircuitValue as _;
 use voting_crypto_deps::{CommitIvkRandomness, DiversifiedTransmissionKey, NullifierDerivingKey};
 
+#[cfg(test)]
 use crate::ff::PrimeField as _;
 use crate::group::{Curve, GroupEncoding};
 use voting_crypto_deps::composition::{
@@ -300,7 +301,7 @@ pub struct Config {
     // imt_root = nf_imt_root.
     q_per_note: Selector,
     // Per-note scope selection gate (condition 11).
-    // Muxes between ivk (external) and ivk_internal based on is_internal flag.
+    // Selects the first or second voting IVK.
     q_scope_select: Selector,
     // IMT non-membership gates (condition 13): conditional swap + interval check.
     imt_config: ImtNonMembershipConfig,
@@ -382,7 +383,7 @@ pub(super) struct NoteSlotWitness {
     pub(super) imt_nf_bounds: Value<[pallas::Base; 3]>,
     pub(super) imt_leaf_pos: Value<u32>,
     pub(super) imt_path: Value<[pallas::Base; IMT_DEPTH]>,
-    /// Whether this note uses the internal (change) scope.
+    /// Select the second voting receiver (change for single-key bundles).
     /// When true, `ivk_internal` is used for Condition 11 instead of `ivk`.
     pub(super) is_internal: Value<bool>,
 }
@@ -439,13 +440,16 @@ impl Circuit {
         self
     }
 
-    /// The real notes and padding use the receiving account. The signed note
-    /// retains its own receiver. Both derive from the same constrained ak and nk.
-    pub(super) fn with_note_key(mut self, key: &FullViewingKey) -> Self {
+    /// Assign only the voting witnesses. TX1 retains its own receiver.
+    pub(super) fn with_note_receivers(
+        mut self,
+        (first, first_scope): (&FullViewingKey, Scope),
+        (second, second_scope): (&FullViewingKey, Scope),
+    ) -> Self {
         self.rivk_switched =
-            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::External));
+            Value::known(voting_crypto_deps::viewing_randomness(first, first_scope));
         self.rivk_switched_internal =
-            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::Internal));
+            Value::known(voting_crypto_deps::viewing_randomness(second, second_scope));
         self
     }
 
@@ -652,7 +656,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             )
         });
 
-        // Scope selection gate (condition 11): muxes between external and internal ivk.
+        // Scope selection gate (condition 11): selects a voting IVK.
         // Defense-by-rejection: `is_internal` is client-witnessed, but a wrong
         // flag selects the wrong ivk and makes the downstream
         // `pk_d = [selected_ivk] * g_d` equality fail.
@@ -988,7 +992,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
 
         // ---------------------------------------------------------------
         // Derive ivk_internal = CommitIvk(ak, nk, rivk_switched_internal).
-        // Used by Condition 11 for notes with internal (change) scope.
+        // Used by Condition 11 for notes assigned to the second receiver.
         // ---------------------------------------------------------------
         let ivk_internal_cell = {
             use voting_crypto_deps::composition::commit_ivk;
@@ -1723,18 +1727,13 @@ fn synthesize_note_slot(
     )?;
 
     // ---------------------------------------------------------------
-    // Condition 11: Diversified address integrity (scope-aware).
+    // Condition 11: Diversified address integrity.
     // pk_d = [selected_ivk] * g_d
-    // where selected_ivk = ivk (external) or ivk_internal, based on is_internal.
     // ---------------------------------------------------------------
 
-    // Proves this note belongs to the prover's key. External notes use ivk
-    // (derived from rivk_switched in condition 5); internal (change) notes use
-    // ivk_internal (derived from rivk_switched_internal). Defense-by-rejection: if a
-    // client witnesses the wrong `is_internal` flag, the mux selects the wrong
-    // ivk and the address ownership check below rejects.
-
-    // Witness the is_internal flag for this note.
+    // For one viewing key, is_internal selects change. For mixed keys it
+    // selects the second receiver, even when both scopes are the same.
+    // Selecting the wrong IVK fails the address ownership check below.
     let is_internal = assign_free_advice(
         layouter.namespace(|| format!("note {s} witness is_internal")),
         config.advices[0],

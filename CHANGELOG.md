@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- A delegation bundle can use two voting receivers in any combination of
+  original and key-switched receipts and change. `DelegationReceivers`
+  lets wallets derive matching padding before signing.
+
 ## v0.17.0-rc.0 (2027-01-01)
 
 ### Changed

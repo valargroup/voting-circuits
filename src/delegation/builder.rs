@@ -103,6 +103,100 @@ pub struct RealNoteInput {
     pub scope: Scope,
 }
 
+/// The two voting receivers assigned to an ordered bundle of notes.
+/// Each receiver is a full viewing key and a scope. TX1 has its own receiver.
+pub struct DelegationReceivers<'a> {
+    first: (&'a FullViewingKey, Scope),
+    second: (&'a FullViewingKey, Scope),
+}
+
+impl std::fmt::Debug for DelegationReceivers<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DelegationReceivers")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> DelegationReceivers<'a> {
+    /// Plan receivers before signing, in the same note order used for proving.
+    /// All keys must share the TX1 account's spend validating and nullifier keys.
+    /// A third distinct receiver requires another bundle.
+    pub fn new(
+        tx1: &FullViewingKey,
+        notes: &[(&'a FullViewingKey, Scope)],
+    ) -> Result<Self, DelegationBuildError> {
+        if !(1..=circuit::MAX_REAL_NOTES).contains(&notes.len()) {
+            return Err(DelegationBuildError::InvalidNoteCount(notes.len()));
+        }
+        // Full viewing keys encode ak || nk || rivk. Only rivk may differ.
+        let account = tx1.to_bytes();
+        let first = notes[0];
+        let mut second = None;
+        for &(key, scope) in notes {
+            if key.to_bytes()[..64] != account[..64] {
+                return Err(DelegationBuildError::InconsistentAccount);
+            }
+            if Self::matches(first, key, scope) {
+                continue;
+            }
+            let other = *second.get_or_insert((key, scope));
+            if !Self::matches(other, key, scope) {
+                return Err(DelegationBuildError::TooManyReceivers);
+            }
+        }
+        if let Some(second) = second {
+            if first.0.to_bytes() != second.0.to_bytes() {
+                return Ok(Self { first, second });
+            }
+        }
+        // Preserve external padding even for change-only single-key bundles.
+        Ok(Self::single_key(first.0))
+    }
+
+    fn single_key(key: &'a FullViewingKey) -> Self {
+        Self {
+            first: (key, Scope::External),
+            second: (key, Scope::Internal),
+        }
+    }
+
+    fn matches(
+        (key, scope): (&FullViewingKey, Scope),
+        fvk: &FullViewingKey,
+        actual: Scope,
+    ) -> bool {
+        scope == actual && key.to_bytes() == fvk.to_bytes()
+    }
+
+    fn padding_ivk(&self) -> pallas::Scalar {
+        let (key, scope) = self.first;
+        ivk_scalar(key, scope, &key.clone().into())
+    }
+
+    /// Derive signing-time padding with the same receiver the prover uses.
+    /// Single-key bundles use the external receiver. Mixed-key bundles use
+    /// the first note's receiver, including its actual scope.
+    pub fn synthetic_padding_note_parts(
+        &self,
+        slot_index: usize,
+        rho: Rho,
+        rseed: RandomSeed,
+    ) -> Result<SyntheticPaddingNoteParts, DelegationBuildError> {
+        let padding = derive_synthetic_padding_note(
+            voting_crypto_deps::nullifier_key(self.first.0).circuit_value(),
+            self.padding_ivk(),
+            slot_index,
+            rho,
+            rseed,
+            PrecomputedRandomnessLocation::PaddedNote(slot_index),
+        )?;
+        Ok(SyntheticPaddingNoteParts {
+            cmx: padding.cmx.to_repr(),
+            nullifier: padding.real_nf.to_repr(),
+        })
+    }
+}
+
 /// The value a delegation's output note pays the voting hotkey.
 ///
 /// The statement leaves this value free, so both variants prove and verify
@@ -159,17 +253,17 @@ fn u64_bits(value: u64) -> impl Iterator<Item = bool> {
         .flat_map(|byte| (0..8).map(move |bit| ((byte >> bit) & 1) == 1))
 }
 
-// Derives the external IVK scalar from the full viewing key and spend validating key.
-// Used to construct padding `(g_d_pad, pk_d_pad)` pairs such that the in-circuit
-// `pk_d = [selected_ivk] * g_d` check (condition 11) holds against the same ivk
-// the circuit derives in condition 5. Padding always uses `is_internal = false`,
-// so the external rivk is the correct scope.
-// Note: Orchard's `FullViewingKey::to_ivk` does not expose the inner Ivk scalar;
-// if it did (e.g. `fvk.ivk_scalar(scope)`), we could drop this re-implementation.
+#[cfg(test)]
 fn external_ivk_scalar(fvk: &FullViewingKey, ak: &SpendValidatingKey) -> pallas::Scalar {
+    ivk_scalar(fvk, Scope::External, ak)
+}
+
+// Padding selects the first voting IVK. Derive its scalar as in condition 5
+// because FullViewingKey::to_ivk does not expose the scalar.
+fn ivk_scalar(fvk: &FullViewingKey, scope: Scope, ak: &SpendValidatingKey) -> pallas::Scalar {
     let ak_point = ak.circuit_value();
     let ak_x = point_x(&ak_point);
-    let rivk = voting_crypto_deps::viewing_randomness(&fvk, Scope::External).circuit_value();
+    let rivk = voting_crypto_deps::viewing_randomness(fvk, scope).circuit_value();
     let domain = voting_crypto_deps::sinsemilla::CommitDomain::new(COMMIT_IVK_PERSONALIZATION);
     let ivk = domain
         .short_commit(
@@ -185,8 +279,8 @@ fn external_ivk_scalar(fvk: &FullViewingKey, ak: &SpendValidatingKey) -> pallas:
                 ),
             &rivk,
         )
-        .expect("external ivk must not be bottom");
-    base_to_scalar(ivk).expect("external ivk must fit in the scalar field")
+        .expect("ivk must not be bottom");
+    base_to_scalar(ivk).expect("ivk must fit in the scalar field")
 }
 
 // Wraps a `pallas::Point` as `NonIdentityPallasPoint` without panicking on identity.
@@ -220,7 +314,7 @@ fn validate_padding_slot_index(slot_index: usize) -> Result<(), DelegationBuildE
 // Derives the synthetic `(g_d_pad, pk_d_pad)` pair for padding slot `slot_index`.
 // `g_d_pad` is domain-separated from Orchard's `DiversifyHash`, so the pair is
 // intentionally not a valid `voting_crypto_deps::orchard::Address`. `pk_d_pad = [ivk] * g_d_pad`
-// satisfies condition 11 by construction (callers must pass the external ivk,
+// satisfies condition 11 by construction (callers must pass the first voting ivk,
 // since padding pins `is_internal = false`). Both points are wrapped as
 // `NonIdentityPallasPoint` via `non_identity_padding_point` so the invariant fails at
 // the builder rather than at proof time.
@@ -340,7 +434,7 @@ fn derive_synthetic_padding_note(
     rseed: RandomSeed,
     location: PrecomputedRandomnessLocation,
 ) -> Result<SyntheticPaddingDerivation, DelegationBuildError> {
-    // Padding uses synthetic address components bound to the external IVK; the
+    // Padding uses synthetic address components bound to the first voting IVK. The
     // rho-scoped seed then supplies the Orchard commitment randomness.
     let (g_d_pad, pk_d_pad) = padding_points(slot_index, ivk)?;
     let psi = voting_crypto_deps::note_psi(&rseed, &rho);
@@ -391,8 +485,8 @@ fn derive_synthetic_padding_note(
 /// Padding slots are not Orchard diversified addresses: `g_d_pad` is
 /// hash-to-curve under [`PADDING_PERSONALIZATION`] (domain-separated from
 /// Orchard's `DiversifyHash`) and `pk_d_pad = [ivk_external] * g_d_pad`.
-/// Pass the voting notes' full viewing key as `fvk`. When TX1 uses a different
-/// receiver, its key produces padding commitments that disagree with the proof.
+/// For single-key bundles pass the voting notes' full viewing key as `fvk`.
+/// For mixed keys use [`DelegationReceivers::synthetic_padding_note_parts`].
 /// Callers must supply the same `slot_index`, `rho`, and `rseed` the
 /// delegation builder will see during proving (e.g. via
 /// [`PaddedNoteData`]) so the off-circuit `cmx`/`nullifier` agree with
@@ -416,22 +510,7 @@ pub fn synthetic_padding_note_parts(
     rho: Rho,
     rseed: RandomSeed,
 ) -> Result<SyntheticPaddingNoteParts, DelegationBuildError> {
-    let ak: SpendValidatingKey = fvk.clone().into();
-    let ivk = external_ivk_scalar(fvk, &ak);
-    let location = PrecomputedRandomnessLocation::PaddedNote(slot_index);
-    let padding = derive_synthetic_padding_note(
-        voting_crypto_deps::nullifier_key(&fvk).circuit_value(),
-        ivk,
-        slot_index,
-        rho,
-        rseed,
-        location,
-    )?;
-
-    Ok(SyntheticPaddingNoteParts {
-        cmx: padding.cmx.to_repr(),
-        nullifier: padding.real_nf.to_repr(),
-    })
+    DelegationReceivers::single_key(fvk).synthetic_padding_note_parts(slot_index, rho, rseed)
 }
 
 // A single padding note slot in the delegation.
@@ -554,8 +633,10 @@ pub(super) fn build_padding_slot_for_testing(
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum DelegationBuildError {
-    /// The supplied notes do not share the TX1 account and a single receiving key.
+    /// A note's spend validating or nullifier key differs from TX1.
     InconsistentAccount,
+    /// The notes require more than two distinct viewing key and scope pairs.
+    TooManyReceivers,
     /// Must have 1 to `circuit::MAX_REAL_NOTES` real notes.
     InvalidNoteCount(usize),
     /// The high-level bundle builder accepts only Ironwood V3 notes.
@@ -615,6 +696,9 @@ impl std::fmt::Display for DelegationBuildError {
         match self {
             DelegationBuildError::InconsistentAccount => {
                 write!(f, "inconsistent delegation account")
+            }
+            DelegationBuildError::TooManyReceivers => {
+                write!(f, "delegation requires more than two voting receivers")
             }
             DelegationBuildError::InvalidNoteCount(n) => {
                 write!(
@@ -700,7 +784,9 @@ impl std::fmt::Display for PrecomputedRandomnessLocation {
 ///
 /// - `real_notes`: 1 to `circuit::MAX_REAL_NOTES` Ironwood V3 notes with their
 ///   keys, Merkle paths, and IMT proofs.
-/// - `fvk`: The TX1 viewing key. Real notes may share another receiving key under the same ak and nk.
+/// - `fvk`: The TX1 viewing key. Real notes may use up to two distinct
+///   (viewing key, scope) pairs under the same ak and nk. Use [`DelegationReceivers`]
+///   to derive padding before signing and retain the same note order.
 /// - `alpha`: Spend auth randomizer for the keystone signature.
 /// - `output_recipient`: Address of the voting hotkey (output note recipient).
 /// - `vote_round_id`: Voting round identifier.
@@ -789,18 +875,8 @@ pub fn build_delegation_bundle_with_output_value(
     // The circuit exposes a fixed MAX_REAL_NOTES shape; callers split larger
     // wallets into multiple delegation proofs rather than changing the VK.
     let n_real = real_notes.len();
-    if n_real == 0 || n_real > circuit::MAX_REAL_NOTES {
-        return Err(DelegationBuildError::InvalidNoteCount(n_real));
-    }
-    let note_key = &real_notes[0].fvk;
-    // A full viewing key encodes ak || nk || rivk. Only rivk may differ.
-    if note_key.to_bytes()[..64] != fvk.to_bytes()[..64]
-        || real_notes
-            .iter()
-            .any(|n| n.fvk.to_bytes() != note_key.to_bytes())
-    {
-        return Err(DelegationBuildError::InconsistentAccount);
-    }
+    let keys: Vec<_> = real_notes.iter().map(|n| (&n.fvk, n.scope)).collect();
+    let receivers = DelegationReceivers::new(fvk, &keys)?;
     for (index, input) in real_notes.iter().enumerate() {
         let note_version = input.note.version();
         if note_version != DELEGATION_NOTE_VERSION {
@@ -817,7 +893,7 @@ pub fn build_delegation_bundle_with_output_value(
     // Derive key material.
     let nk_val = voting_crypto_deps::nullifier_key(&fvk).circuit_value();
     let ak: SpendValidatingKey = fvk.clone().into();
-    let ivk = external_ivk_scalar(note_key, &ak);
+    let ivk = receivers.padding_ivk();
 
     // Derive the nullifier domain for this round (ZIP §Nullifier Domains).
     let dom = derive_nullifier_domain(vote_round_id);
@@ -860,7 +936,11 @@ pub fn build_delegation_bundle_with_output_value(
             imt_nf_bounds: Value::known(input.imt_proof.nf_bounds),
             imt_leaf_pos: Value::known(input.imt_proof.leaf_pos),
             imt_path: Value::known(input.imt_proof.path),
-            is_internal: Value::known(matches!(input.scope, Scope::Internal)),
+            is_internal: Value::known(DelegationReceivers::matches(
+                receivers.second,
+                &input.fvk,
+                input.scope,
+            )),
         };
 
         note_slots.push(slot);
@@ -1001,7 +1081,7 @@ pub fn build_delegation_bundle_with_output_value(
     // the proof + instance to the vote chain. The verifier only needs
     // the instance, proof, and verification key.
     let circuit = circuit::Circuit::from_note_unchecked(fvk, &signed_note, alpha)
-        .with_note_key(note_key)
+        .with_note_receivers(receivers.first, receivers.second)
         .with_output_note(&output_note)
         .with_notes(notes)
         .with_van_comm_rand(van_comm_rand)
@@ -1208,14 +1288,26 @@ mod tests {
         imt_provider: &impl ImtProvider,
         rng: &mut (impl Rng + CryptoRng),
     ) -> (Vec<RealNoteInput>, pallas::Base) {
+        let receivers: Vec<_> = scopes.iter().map(|&scope| (fvk, scope)).collect();
+        make_receiver_inputs(&receivers, values, note_version, imt_provider, rng)
+    }
+
+    fn make_receiver_inputs(
+        receivers: &[(&FullViewingKey, Scope)],
+        values: &[u64],
+        note_version: NoteVersion,
+        imt_provider: &impl ImtProvider,
+        rng: &mut (impl Rng + CryptoRng),
+    ) -> (Vec<RealNoteInput>, pallas::Base) {
         let n = values.len();
         assert!((1..=circuit::MAX_REAL_NOTES).contains(&n));
-        assert_eq!(n, scopes.len());
+        assert_eq!(n, receivers.len());
 
         // Create notes.
         let mut notes = Vec::with_capacity(n);
         for (idx, &v) in values.iter().enumerate() {
-            let recipient = fvk.address_at(0u32, scopes[idx]);
+            let (fvk, scope) = receivers[idx];
+            let recipient = fvk.address_at(0u32, scope);
             let note_value = NoteValue::from_raw(v);
             let (_, _, dummy_parent) =
                 voting_crypto_deps::dummy_note(&mut *rng, None, note_version);
@@ -1268,6 +1360,7 @@ mod tests {
             }
             let merkle_path = MerklePath::from_parts(i as u32, auth_path);
 
+            let (fvk, scope) = receivers[i];
             let real_nf = note.nullifier(fvk);
             let imt_proof = imt_provider
                 .non_membership_proof(real_nf.circuit_value())
@@ -1278,7 +1371,7 @@ mod tests {
                 fvk: fvk.clone(),
                 merkle_path,
                 imt_proof,
-                scope: scopes[i],
+                scope,
             });
         }
 
@@ -1302,6 +1395,110 @@ mod tests {
         )
     }
 
+    fn switched_key(fvk: &FullViewingKey, other: &FullViewingKey) -> FullViewingKey {
+        let mut bytes = fvk.to_bytes();
+        bytes[64..].copy_from_slice(&other.to_bytes()[64..]);
+        FullViewingKey::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn receiver_pair_limits_and_padding() {
+        let mut rng = OsRng;
+        let original = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let foreign = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let switched = switched_key(&original, &foreign);
+        let received = (&original, Scope::External);
+        let change = (&original, Scope::Internal);
+        let switched_change = (&switched, Scope::Internal);
+
+        assert!(matches!(
+            DelegationReceivers::new(&original, &[received, (&foreign, Scope::External)]),
+            Err(DelegationBuildError::InconsistentAccount)
+        ));
+        assert!(matches!(
+            DelegationReceivers::new(&original, &[received, switched_change, change]),
+            Err(DelegationBuildError::TooManyReceivers)
+        ));
+
+        let (_, rho, rseed) = precomputed_padding_note(&mut rng);
+        let legacy = synthetic_padding_note_parts(&original, 3, rho, rseed).unwrap();
+        for notes in [&[change][..], &[change, received][..]] {
+            let plan = DelegationReceivers::new(&original, notes).unwrap();
+            let parts = plan.synthetic_padding_note_parts(3, rho, rseed).unwrap();
+            assert_eq!(parts.cmx, legacy.cmx);
+            assert_eq!(parts.nullifier, legacy.nullifier);
+        }
+        let plan = DelegationReceivers::new(&original, &[change, switched_change]).unwrap();
+        let mixed = plan.synthetic_padding_note_parts(3, rho, rseed).unwrap();
+        assert_ne!(mixed.cmx, legacy.cmx);
+        assert_ne!(mixed.nullifier, legacy.nullifier);
+    }
+
+    #[test]
+    #[ignore = "long-running real delegation proofs for all six pairs"]
+    fn receiver_pair_real_proofs() {
+        use crate::delegation::{create_delegation_proof, verify_delegation_proof};
+        let mut rng = OsRng;
+        let original = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let other = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let switched = switched_key(&original, &other);
+        let receivers = [
+            (&original, Scope::Internal),
+            (&switched, Scope::External),
+            (&original, Scope::External),
+            (&switched, Scope::Internal),
+        ];
+        let imt = SpacedLeafImtProvider::new();
+        for (i, &first) in receivers.iter().enumerate() {
+            for &second in &receivers[i + 1..] {
+                // Reuse the first receiver after the second and leave room for padding.
+                let notes = [first, second, first];
+                let (padding, rho, rseed) = precomputed_padding_note(&mut rng);
+                let parts = DelegationReceivers::new(&original, &notes)
+                    .unwrap()
+                    .synthetic_padding_note_parts(notes.len(), rho, rseed)
+                    .unwrap();
+                let precomputed = PrecomputedRandomness {
+                    padded_notes: vec![padding, make_valid_padded_note_data(&mut rng)],
+                    rseed_signed: [1; 32],
+                    rseed_output: [2; 32],
+                };
+                let (inputs, root) = make_receiver_inputs(
+                    &notes,
+                    &[13_000_000; 3],
+                    DELEGATION_NOTE_VERSION,
+                    &imt,
+                    &mut rng,
+                );
+                let bundle = build_delegation_bundle(
+                    inputs,
+                    &original,
+                    pallas::Scalar::random(&mut rng),
+                    original.address_at(1u32, Scope::External),
+                    pallas::Base::random(&mut rng),
+                    root,
+                    pallas::Base::random(&mut rng),
+                    &imt,
+                    &mut rng,
+                    Some(&precomputed),
+                )
+                .unwrap();
+                assert_delegation_output_shape(&bundle);
+                assert_known(&bundle.circuit.notes_for_testing()[notes.len()].cm, |cm| {
+                    cm.coordinates().unwrap().x().to_repr() == parts.cmx
+                });
+                let nk = voting_crypto_deps::nullifier_key(&original).circuit_value();
+                let nf = pallas::Base::from_repr(parts.nullifier).unwrap();
+                assert_eq!(
+                    bundle.instance.gov_null[notes.len()],
+                    gov_null_hash(nk, bundle.instance.dom, nf)
+                );
+                let proof = create_delegation_proof(bundle.circuit, &bundle.instance).unwrap();
+                verify_delegation_proof(&proof, &bundle.instance).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn split_receiver_binding() {
         let values = &[13_000_000, 13_000_000];
@@ -1317,9 +1514,7 @@ mod tests {
 
         let imt = SpacedLeafImtProvider::new();
         let other = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
-        let mut bytes = fvk.to_bytes();
-        bytes[64..].copy_from_slice(&other.to_bytes()[64..]);
-        let switched = FullViewingKey::from_bytes(&bytes).unwrap();
+        let switched = switched_key(&fvk, &other);
         let (inputs, nc_root) = make_real_note_inputs(&switched, values, scopes, &imt, &mut rng);
 
         let (first_padding, rho, rseed) = precomputed_padding_note(&mut rng);
@@ -1378,7 +1573,9 @@ mod tests {
         );
 
         // Keep the public inputs and notes, but substitute a different receiver witness.
-        let wrong = bundle.circuit.with_note_key(&fvk);
+        let wrong = bundle
+            .circuit
+            .with_note_receivers((&fvk, Scope::External), (&fvk, Scope::Internal));
         assert!(MockProver::run(K, &wrong, vec![pi])
             .unwrap()
             .verify()
@@ -1818,7 +2015,7 @@ mod tests {
             );
         }
 
-        // Sanity: the external ivk must NOT validate internal-scope addresses,
+        // Sanity: the ivk must NOT validate internal-scope addresses,
         // catching a bug where `rivk(Scope::External)` is silently swapped for
         // `rivk(Scope::Internal)`.
         let internal_addr = fvk.address_at(0u32, Scope::Internal);
