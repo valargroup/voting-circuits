@@ -46,9 +46,9 @@ in `imt.rs` for delegation-only hashes.
    * **nk**: nullifier deriving key.
    * **ak**: spend validating key (the long-lived public key for spend authorization).
    * **alpha**: a fresh random scalar used to rerandomize the spend authorization key for each transaction.
-   * **rivk**: the original external randomness for the synthetic TX1 receiver.
-   * **note_rivk**: the external randomness for voting notes and padding.
-   * **rivk_internal**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (internal/change scope).
+   * **rivk_original**: the original external randomness for the synthetic TX1 receiver.
+   * **rivk_switched**: the external randomness for voting notes and padding.
+   * **rivk_switched_internal**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (internal/change scope).
    * **rcm_signed**: the note commitment trapdoor (randomness).
    * **g_d_signed**: the diversified generator from the note recipient's address.
    * **pk_d_signed**: the diversified transmission key from the note recipient's address.
@@ -83,8 +83,8 @@ in `imt.rs` for delegation-only hashes.
    * **remainder**: honestly `v_total mod 12,500,000`, witnessed as a free advice. Range-checked to `[0, 2^24)` rather than `[0, BALLOT_DIVISOR)` (see §8 "Soundness scope").
 
 - Internal wires (not public inputs, not free witnesses)
-   * **ivk**: derived in condition 5 (CommitIvk with external `note_rivk`), shared with condition 11.
-   * **ivk_internal**: derived in condition 5 (CommitIvk with internal `rivk_internal`), shared with condition 11.
+   * **ivk**: derived in condition 5 (CommitIvk with external `rivk_switched`), shared with condition 11.
+   * **ivk_internal**: derived in condition 5 (CommitIvk with internal `rivk_switched_internal`), shared with condition 11.
    * **cmx_1..5**: produced by per-note condition 9, consumed by condition 3.
    * **v_1..5**: produced by per-note condition 9, consumed by conditions 7 and 8.
 
@@ -143,7 +143,7 @@ The voter does not own a 1-zatoshi keystone note that the proof spends.
 The keystone branch's in-circuit conditions therefore sort into three
 buckets, useful for auditing future refactors:
 
-- **Protocol-relevant.** Condition 5 (the prover knows `(ak, nk, note_rivk)`
+- **Protocol-relevant.** Condition 5 (the prover knows `(ak, nk, rivk_switched)`
   consistent with the real-note slots' `ivk`); condition 4
   (`rk = [α]·SpendAuthG + ak`).
 - **Wallet-authorization binding (load-bearing as a chain).** Condition
@@ -262,9 +262,9 @@ Where:
 Purpose: proves the signed note's address belongs to the same key material `(ak, nk)`. Derives `ivk` (external) and `ivk_internal` — used by condition 11 for per-note ownership checks with scope selection.
 
 ```
-ivk_signed = CommitIvk_rivk(ExtractP(ak_P), nk)
-ivk = CommitIvk_note_rivk(ExtractP(ak_P), nk)
-ivk_internal = CommitIvk_rivk_internal(ExtractP(ak_P), nk)
+ivk_signed = CommitIvk_rivk_original(ExtractP(ak_P), nk)
+ivk = CommitIvk_rivk_switched(ExtractP(ak_P), nk)
+ivk_internal = CommitIvk_rivk_switched_internal(ExtractP(ak_P), nk)
 pk_d_signed = [ivk_signed] * g_d_signed
 ```
 
@@ -279,9 +279,9 @@ All three incoming viewing keys are private. Only the two note keys flow into co
 Where:
 - **ak_P** — the spend validating key (shared with condition 4). `ExtractP(ak_P)` extracts its x-coordinate.
 - **nk** — the nullifier deriving key (shared with conditions 2, 12, 14).
-- **rivk** — the CommitIvk randomness for external scope, extracted from the full viewing key via `voting_crypto_deps::viewing_randomness(&fvk, Scope::External)`.
-- **note_rivk** comes from the external scope of the voting notes’ viewing key.
-- **rivk_internal** — the CommitIvk randomness for internal (change) scope, extracted via `voting_crypto_deps::viewing_randomness(&note_key, Scope::Internal)`.
+- **rivk_original** — the CommitIvk randomness for external scope, extracted from the full viewing key via `voting_crypto_deps::viewing_randomness(&fvk, Scope::External)`.
+- **rivk_switched** comes from the external scope of the voting notes’ viewing key.
+- **rivk_switched_internal** — the CommitIvk randomness for internal (change) scope, extracted via `voting_crypto_deps::viewing_randomness(&note_key, Scope::Internal)`.
 - **g_d_signed** — the diversified generator from the note recipient's address.
 - **pk_d_signed** — the diversified transmission key from the note recipient's address.
 
@@ -418,7 +418,7 @@ selected_ivk = ivk + is_internal * (ivk_internal - ivk)
 pk_d = [selected_ivk] * g_d
 ```
 
-The `q_scope_select` custom gate muxes between `ivk` (external scope) and `ivk_internal` (internal/change scope) based on the per-note `is_internal` flag. External notes use `ivk` derived from `note_rivk`; internal (change) notes use `ivk_internal` derived from `rivk_internal`. The gate constrains `is_internal` to be boolean.
+The `q_scope_select` custom gate muxes between `ivk` (external scope) and `ivk_internal` (internal/change scope) based on the per-note `is_internal` flag. External notes use `ivk` derived from `rivk_switched`; internal (change) notes use `ivk_internal` derived from `rivk_switched_internal`. The gate constrains `is_internal` to be boolean.
 
 Where:
 - **ivk** — the external-scope internal wire from condition 5.
