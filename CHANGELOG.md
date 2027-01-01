@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.17.0-rc.0 (2027-01-01)
+
 ### Changed
 
 - Delegation now supports distinct TX1 and voting receivers sharing the same
