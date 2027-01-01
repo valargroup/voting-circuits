@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- Delegation now supports distinct TX1 and voting receivers sharing the same
+  `ak` and `nk`. The delegation verifying key changes even though the public
+  inputs stay the same. Wallets and validators must coordinate the upgrade.
+
 ## v0.16.1-rc.3 (2026-12-18)
 
 ### Changed
