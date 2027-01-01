@@ -404,6 +404,7 @@ pub struct Circuit {
     ak: Value<SpendValidatingKey>,
     alpha: Value<pallas::Scalar>,
     rivk: Value<CommitIvkRandomness>,
+    note_rivk: Value<CommitIvkRandomness>,
     rivk_internal: Value<CommitIvkRandomness>,
     rcm_signed: Value<pallas::Scalar>,
     g_d_signed: Value<NonIdentityPallasPoint>,
@@ -428,6 +429,15 @@ pub struct Circuit {
 }
 
 impl Circuit {
+    /// The real notes and padding use the receiving account. The signed note
+    /// retains its own receiver. Both derive from the same constrained ak and nk.
+    pub(super) fn with_note_key(mut self, key: &FullViewingKey) -> Self {
+        self.note_rivk = Value::known(voting_crypto_deps::viewing_randomness(key, Scope::External));
+        self.rivk_internal =
+            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::Internal));
+        self
+    }
+
     /// Constructs a `Circuit` from a note, its full viewing key, and the spend auth randomizer.
     pub(super) fn from_note_unchecked(
         fvk: &FullViewingKey,
@@ -449,6 +459,7 @@ impl Circuit {
                 &fvk,
                 Scope::External,
             )),
+            note_rivk: Value::known(voting_crypto_deps::viewing_randomness(fvk, Scope::External)),
             rivk_internal: Value::known(voting_crypto_deps::viewing_randomness(
                 &fvk,
                 Scope::Internal,
@@ -926,7 +937,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             layouter.namespace(|| "rivk"),
             self.rivk.map(|rivk| rivk.circuit_value()),
         )?;
-        let ivk_cell = prove_address_ownership(
+        let _signed_ivk = prove_address_ownership(
             config.sinsemilla_chip_1(),
             ecc_chip.clone(),
             config.commit_ivk_chip(),
@@ -938,6 +949,27 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             &g_d_signed,
             &pk_d_signed,
         )?;
+
+        // The switch changes the receiving key. This binds the note slots
+        // to the TX1 account without asserting when a key switch occurred.
+        let ivk_cell = {
+            use voting_crypto_deps::composition::commit_ivk;
+            let note_rivk = ScalarFixed::new(
+                ecc_chip.clone(),
+                layouter.namespace(|| "note_rivk"),
+                self.note_rivk.map(|rivk| rivk.circuit_value()),
+            )?;
+            let note_ivk = commit_ivk(
+                config.sinsemilla_chip_1(),
+                ecc_chip.clone(),
+                config.commit_ivk_chip(),
+                layouter.namespace(|| "commit_note_ivk"),
+                ak_for_internal.clone(),
+                nk.clone(),
+                note_rivk,
+            )?;
+            note_ivk.inner().clone()
+        };
 
         // ---------------------------------------------------------------
         // Derive ivk_internal = CommitIvk(ak, nk, rivk_internal).

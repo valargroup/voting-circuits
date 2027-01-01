@@ -46,7 +46,8 @@ in `imt.rs` for delegation-only hashes.
    * **nk**: nullifier deriving key.
    * **ak**: spend validating key (the long-lived public key for spend authorization).
    * **alpha**: a fresh random scalar used to rerandomize the spend authorization key for each transaction.
-   * **rivk**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (external scope).
+   * **rivk**: the original external randomness for the synthetic TX1 receiver.
+   * **note_rivk**: the external randomness for voting notes and padding.
    * **rivk_internal**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (internal/change scope).
    * **rcm_signed**: the note commitment trapdoor (randomness).
    * **g_d_signed**: the diversified generator from the note recipient's address.
@@ -82,7 +83,7 @@ in `imt.rs` for delegation-only hashes.
    * **remainder**: honestly `v_total mod 12,500,000`, witnessed as a free advice. Range-checked to `[0, 2^24)` rather than `[0, BALLOT_DIVISOR)` (see §8 "Soundness scope").
 
 - Internal wires (not public inputs, not free witnesses)
-   * **ivk**: derived in condition 5 (CommitIvk with external `rivk`), shared with condition 11.
+   * **ivk**: derived in condition 5 (CommitIvk with external `note_rivk`), shared with condition 11.
    * **ivk_internal**: derived in condition 5 (CommitIvk with internal `rivk_internal`), shared with condition 11.
    * **cmx_1..5**: produced by per-note condition 9, consumed by condition 3.
    * **v_1..5**: produced by per-note condition 9, consumed by conditions 7 and 8.
@@ -142,7 +143,7 @@ The voter does not own a 1-zatoshi keystone note that the proof spends.
 The keystone branch's in-circuit conditions therefore sort into three
 buckets, useful for auditing future refactors:
 
-- **Protocol-relevant.** Condition 5 (the prover knows `(ak, nk, rivk)`
+- **Protocol-relevant.** Condition 5 (the prover knows `(ak, nk, note_rivk)`
   consistent with the real-note slots' `ivk`); condition 4
   (`rk = [α]·SpendAuthG + ak`).
 - **Wallet-authorization binding (load-bearing as a chain).** Condition
@@ -261,28 +262,30 @@ Where:
 Purpose: proves the signed note's address belongs to the same key material `(ak, nk)`. Derives `ivk` (external) and `ivk_internal` — used by condition 11 for per-note ownership checks with scope selection.
 
 ```
-ivk = CommitIvk_rivk(ExtractP(ak_P), nk)
+ivk_signed = CommitIvk_rivk(ExtractP(ak_P), nk)
+ivk = CommitIvk_note_rivk(ExtractP(ak_P), nk)
 ivk_internal = CommitIvk_rivk_internal(ExtractP(ak_P), nk)
-pk_d_signed = [ivk] * g_d_signed
+pk_d_signed = [ivk_signed] * g_d_signed
 ```
 
 Without address integrity, the nullifier integrity proves "I know (nk, rho, psi, cm) that produce this nullifier" and "I know ak such that rk = ak + [alpha] * G", but nothing ties ak to nk. A malicious prover could supply their own `ak` and someone else's `nk`.
 
-`CommitIvk(ExtractP(ak), nk)` forces `ak` and `nk` to come from the same key tree. `pk_d_signed = [ivk] * g_d_signed` proves the note's destination address was derived from this specific ivk.
+All three derivations reuse the same constrained ak and nk. The device recognizes the original TX1 receiver while the wallet selects switched receipts and change. The proof does not establish that a key switch occurred or that the randomness came from a particular switch. The wallet applies that selection policy.
 
 The `ivk = ⊥` case is handled internally by `CommitDomain::short_commit`: incomplete addition allows the identity to occur, and synthesis detects this edge case and aborts proof creation. No explicit conditional is needed in the circuit.
 
-**Both ivk values are internal wires** — they are NOT constrained to public inputs. They flow directly to condition 11 (per-note address checks) via cell reuse. `ivk_internal` is derived identically to `ivk` but uses `rivk_internal` (the change-scope blinding factor) instead of `rivk`.
+All three incoming viewing keys are private. Only the two note keys flow into condition 11.
 
 Where:
 - **ak_P** — the spend validating key (shared with condition 4). `ExtractP(ak_P)` extracts its x-coordinate.
 - **nk** — the nullifier deriving key (shared with conditions 2, 12, 14).
 - **rivk** — the CommitIvk randomness for external scope, extracted from the full viewing key via `voting_crypto_deps::viewing_randomness(&fvk, Scope::External)`.
-- **rivk_internal** — the CommitIvk randomness for internal (change) scope, extracted via `voting_crypto_deps::viewing_randomness(&fvk, Scope::Internal)`.
+- **note_rivk** comes from the external scope of the voting notes’ viewing key.
+- **rivk_internal** — the CommitIvk randomness for internal (change) scope, extracted via `voting_crypto_deps::viewing_randomness(&note_key, Scope::Internal)`.
 - **g_d_signed** — the diversified generator from the note recipient's address.
 - **pk_d_signed** — the diversified transmission key from the note recipient's address.
 
-**Constructions:** Shared `circuit::address_ownership::prove_address_ownership` (CommitIvk + `[ivk]*g_d` + constrain to pk_d). Uses `CommitIvkChip`, `SinsemillaChip` (config 1), `EccChip` internally. A second `commit_ivk` call derives `ivk_internal`.
+**Constructions:** Shared `circuit::address_ownership::prove_address_ownership` (CommitIvk + `[ivk]*g_d` + constrain to pk_d). Uses `CommitIvkChip`, `SinsemillaChip` (config 1), `EccChip` internally. Two additional `commit_ivk` calls derive the external and change keys for condition 11.
 
 ## 6. Output Note Commitment Integrity
 
@@ -415,7 +418,7 @@ selected_ivk = ivk + is_internal * (ivk_internal - ivk)
 pk_d = [selected_ivk] * g_d
 ```
 
-The `q_scope_select` custom gate muxes between `ivk` (external scope) and `ivk_internal` (internal/change scope) based on the per-note `is_internal` flag. External notes use `ivk` derived from `rivk`; internal (change) notes use `ivk_internal` derived from `rivk_internal`. The gate constrains `is_internal` to be boolean.
+The `q_scope_select` custom gate muxes between `ivk` (external scope) and `ivk_internal` (internal/change scope) based on the per-note `is_internal` flag. External notes use `ivk` derived from `note_rivk`; internal (change) notes use `ivk_internal` derived from `rivk_internal`. The gate constrains `is_internal` to be boolean.
 
 Where:
 - **ivk** — the external-scope internal wire from condition 5.

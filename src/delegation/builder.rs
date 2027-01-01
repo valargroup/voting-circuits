@@ -552,6 +552,8 @@ pub(super) fn build_padding_slot_for_testing(
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum DelegationBuildError {
+    /// The supplied notes do not share the TX1 account and a single receiving key.
+    InconsistentAccount,
     /// Must have 1 to `circuit::MAX_REAL_NOTES` real notes.
     InvalidNoteCount(usize),
     /// The high-level bundle builder accepts only Ironwood V3 notes.
@@ -609,6 +611,9 @@ impl From<super::imt::ImtError> for DelegationBuildError {
 impl std::fmt::Display for DelegationBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            DelegationBuildError::InconsistentAccount => {
+                write!(f, "inconsistent delegation account")
+            }
             DelegationBuildError::InvalidNoteCount(n) => {
                 write!(
                     f,
@@ -693,7 +698,7 @@ impl std::fmt::Display for PrecomputedRandomnessLocation {
 ///
 /// - `real_notes`: 1 to `circuit::MAX_REAL_NOTES` Ironwood V3 notes with their
 ///   keys, Merkle paths, and IMT proofs.
-/// - `fvk`: The delegator's full viewing key (shared across all real notes).
+/// - `fvk`: The TX1 viewing key. Real notes may share another receiving key under the same ak and nk.
 /// - `alpha`: Spend auth randomizer for the keystone signature.
 /// - `output_recipient`: Address of the voting hotkey (output note recipient).
 /// - `vote_round_id`: Voting round identifier.
@@ -785,6 +790,15 @@ pub fn build_delegation_bundle_with_output_value(
     if n_real == 0 || n_real > circuit::MAX_REAL_NOTES {
         return Err(DelegationBuildError::InvalidNoteCount(n_real));
     }
+    let note_key = &real_notes[0].fvk;
+    // A full viewing key encodes ak || nk || rivk. Only rivk may differ.
+    if note_key.to_bytes()[..64] != fvk.to_bytes()[..64]
+        || real_notes
+            .iter()
+            .any(|n| n.fvk.to_bytes() != note_key.to_bytes())
+    {
+        return Err(DelegationBuildError::InconsistentAccount);
+    }
     for (index, input) in real_notes.iter().enumerate() {
         let note_version = input.note.version();
         if note_version != DELEGATION_NOTE_VERSION {
@@ -801,7 +815,7 @@ pub fn build_delegation_bundle_with_output_value(
     // Derive key material.
     let nk_val = voting_crypto_deps::nullifier_key(&fvk).circuit_value();
     let ak: SpendValidatingKey = fvk.clone().into();
-    let ivk = external_ivk_scalar(fvk, &ak);
+    let ivk = external_ivk_scalar(note_key, &ak);
 
     // Derive the nullifier domain for this round (ZIP §Nullifier Domains).
     let dom = derive_nullifier_domain(vote_round_id);
@@ -985,6 +999,7 @@ pub fn build_delegation_bundle_with_output_value(
     // the proof + instance to the vote chain. The verifier only needs
     // the instance, proof, and verification key.
     let circuit = circuit::Circuit::from_note_unchecked(fvk, &signed_note, alpha)
+        .with_note_key(note_key)
         .with_output_note(&output_note)
         .with_notes(notes)
         .with_van_comm_rand(van_comm_rand)
@@ -1286,6 +1301,67 @@ mod tests {
     }
 
     /// Helper: build a bundle with explicit scopes.
+    #[test]
+    fn split_receiver_binding() {
+        let values = &[13_000_000, 13_000_000];
+        let scopes = &[Scope::External, Scope::Internal];
+        assert_eq!(values.len(), scopes.len());
+        let mut rng = OsRng;
+        let sk = voting_crypto_deps::random_spending_key(&mut rng);
+        let fvk: FullViewingKey = (&sk).into();
+        let output_recipient = fvk.address_at(1u32, Scope::External);
+        let vote_round_id = pallas::Base::random(&mut rng);
+        let van_comm_rand = pallas::Base::random(&mut rng);
+        let alpha = pallas::Scalar::random(&mut rng);
+
+        let imt = SpacedLeafImtProvider::new();
+        let other = FullViewingKey::from(&voting_crypto_deps::random_spending_key(&mut rng));
+        let mut bytes = fvk.to_bytes();
+        bytes[64..].copy_from_slice(&other.to_bytes()[64..]);
+        let switched = FullViewingKey::from_bytes(&bytes).unwrap();
+        let (inputs, nc_root) = make_real_note_inputs(&switched, values, scopes, &imt, &mut rng);
+
+        let bundle = build_delegation_bundle(
+            inputs,
+            &fvk,
+            alpha,
+            output_recipient,
+            vote_round_id,
+            nc_root,
+            van_comm_rand,
+            &imt,
+            &mut rng,
+            None,
+        )
+        .unwrap();
+
+        assert_delegation_output_shape(&bundle);
+        verify_bundle(&bundle);
+        // Keep the public inputs and notes, but substitute a different receiver witness.
+        let pi = bundle.instance.to_halo2_instance();
+        let wrong = bundle.circuit.with_note_key(&fvk);
+        assert!(MockProver::run(K, &wrong, vec![pi])
+            .unwrap()
+            .verify()
+            .is_err());
+        let (foreign, root) = make_real_note_inputs(&other, values, scopes, &imt, &mut rng);
+        assert!(matches!(
+            build_delegation_bundle(
+                foreign,
+                &fvk,
+                alpha,
+                output_recipient,
+                vote_round_id,
+                root,
+                van_comm_rand,
+                &imt,
+                &mut rng,
+                None
+            ),
+            Err(DelegationBuildError::InconsistentAccount)
+        ));
+    }
+
     fn build_bundle(values: &[u64], scopes: &[Scope]) -> DelegationBundle {
         assert_eq!(values.len(), scopes.len());
         let mut rng = OsRng;
