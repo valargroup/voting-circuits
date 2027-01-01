@@ -32,6 +32,7 @@ use std::vec::Vec;
 use voting_crypto_deps::CircuitValue as _;
 use voting_crypto_deps::{CommitIvkRandomness, DiversifiedTransmissionKey, NullifierDerivingKey};
 
+#[cfg(test)]
 use crate::ff::PrimeField as _;
 use crate::group::{Curve, GroupEncoding};
 use voting_crypto_deps::composition::{
@@ -403,11 +404,8 @@ pub struct Circuit {
     cm_signed: Value<NoteCommitment>,
     ak: Value<SpendValidatingKey>,
     alpha: Value<pallas::Scalar>,
-    // These names describe wallet usage. The circuit checks receiver ownership
-    // under shared ak and nk without proving a key switch or its derivation.
-    rivk_original: Value<CommitIvkRandomness>,
-    rivk_switched: Value<CommitIvkRandomness>,
-    rivk_switched_internal: Value<CommitIvkRandomness>,
+    rivk: Value<CommitIvkRandomness>,
+    rivk_internal: Value<CommitIvkRandomness>,
     rcm_signed: Value<pallas::Scalar>,
     g_d_signed: Value<NonIdentityPallasPoint>,
     pk_d_signed: Value<DiversifiedTransmissionKey>,
@@ -431,21 +429,16 @@ pub struct Circuit {
 }
 
 impl Circuit {
-    /// Change only the TX1 receiver witness while retaining the signed note.
-    #[cfg(test)]
-    pub(super) fn with_tx1_receiver_for_testing(mut self, key: &FullViewingKey) -> Self {
-        self.rivk_original =
-            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::External));
+    /// Populate the existing second receiver witness for switched note bundles.
+    /// The first receiver remains the TX1 and padding receiver.
+    pub(super) fn with_second_receiver(mut self, key: &FullViewingKey, scope: Scope) -> Self {
+        self.rivk_internal = Value::known(voting_crypto_deps::viewing_randomness(key, scope));
         self
     }
 
-    /// The real notes and padding use the receiving account. The signed note
-    /// retains its own receiver. Both derive from the same constrained ak and nk.
-    pub(super) fn with_note_key(mut self, key: &FullViewingKey) -> Self {
-        self.rivk_switched =
-            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::External));
-        self.rivk_switched_internal =
-            Value::known(voting_crypto_deps::viewing_randomness(key, Scope::Internal));
+    #[cfg(test)]
+    pub(super) fn with_tx1_receiver_for_testing(mut self, key: &FullViewingKey) -> Self {
+        self.rivk = Value::known(voting_crypto_deps::viewing_randomness(key, Scope::External));
         self
     }
 
@@ -466,15 +459,11 @@ impl Circuit {
             cm_signed: Value::known(note.commitment()),
             ak: Value::known(fvk.clone().into()),
             alpha: Value::known(alpha),
-            rivk_original: Value::known(voting_crypto_deps::viewing_randomness(
+            rivk: Value::known(voting_crypto_deps::viewing_randomness(
                 &fvk,
                 Scope::External,
             )),
-            rivk_switched: Value::known(voting_crypto_deps::viewing_randomness(
-                fvk,
-                Scope::External,
-            )),
-            rivk_switched_internal: Value::known(voting_crypto_deps::viewing_randomness(
+            rivk_internal: Value::known(voting_crypto_deps::viewing_randomness(
                 &fvk,
                 Scope::Internal,
             )),
@@ -934,24 +923,24 @@ impl plonk::Circuit<pallas::Base> for Circuit {
         )?;
 
         // ---------------------------------------------------------------
-        // Condition 5: CommitIvk → ivk_signed (internal wire, not a public input).
-        // pk_d_signed = [ivk_signed] * g_d_signed.
+        // Condition 5: CommitIvk → ivk (internal wire, not a public input).
+        // pk_d_signed = [ivk] * g_d_signed.
         // ---------------------------------------------------------------
 
         // Diversified address integrity via shared address_ownership gadget.
-        // ivk_signed = ⊥ or pk_d_signed = [ivk_signed] * g_d_signed where ivk_signed = CommitIvk_rivk_original(ExtractP(ak_P), nk).
+        // ivk = ⊥ or pk_d_signed = [ivk] * g_d_signed where ivk = CommitIvk_rivk(ExtractP(ak_P), nk).
         // The ⊥ case is handled internally by CommitDomain::short_commit.
         //
-        // Reuse the constrained TX1 account keys for both voting note scopes.
+        // Save ak cell before prove_address_ownership consumes it — we need it
+        // again below for deriving ivk_internal.
         let ak = ak_P.extract_p().inner().clone();
         let ak_for_internal = ak.clone();
-        let rivk_original = ScalarFixed::new(
+        let rivk = ScalarFixed::new(
             ecc_chip.clone(),
-            layouter.namespace(|| "rivk_original"),
-            self.rivk_original
-                .map(|randomness| randomness.circuit_value()),
+            layouter.namespace(|| "rivk"),
+            self.rivk.map(|rivk| rivk.circuit_value()),
         )?;
-        let _signed_ivk = prove_address_ownership(
+        let ivk_cell = prove_address_ownership(
             config.sinsemilla_chip_1(),
             ecc_chip.clone(),
             config.commit_ivk_chip(),
@@ -959,44 +948,21 @@ impl plonk::Circuit<pallas::Base> for Circuit {
             "cond5",
             ak,
             nk.clone(),
-            rivk_original,
+            rivk,
             &g_d_signed,
             &pk_d_signed,
         )?;
 
-        // The voting receiver has its own randomness. These constraints do
-        // not establish whether a key switch occurred.
-        let ivk_cell = {
-            use voting_crypto_deps::composition::commit_ivk;
-            let rivk_switched = ScalarFixed::new(
-                ecc_chip.clone(),
-                layouter.namespace(|| "rivk_switched"),
-                self.rivk_switched
-                    .map(|randomness| randomness.circuit_value()),
-            )?;
-            let note_ivk = commit_ivk(
-                config.sinsemilla_chip_1(),
-                ecc_chip.clone(),
-                config.commit_ivk_chip(),
-                layouter.namespace(|| "commit_note_ivk"),
-                ak_for_internal.clone(),
-                nk.clone(),
-                rivk_switched,
-            )?;
-            note_ivk.inner().clone()
-        };
-
         // ---------------------------------------------------------------
-        // Derive ivk_internal = CommitIvk(ak, nk, rivk_switched_internal).
+        // Derive ivk_internal = CommitIvk(ak, nk, rivk_internal).
         // Used by Condition 11 for notes with internal (change) scope.
         // ---------------------------------------------------------------
         let ivk_internal_cell = {
             use voting_crypto_deps::composition::commit_ivk;
-            let rivk_switched_internal = ScalarFixed::new(
+            let rivk_internal = ScalarFixed::new(
                 ecc_chip.clone(),
-                layouter.namespace(|| "rivk_switched_internal"),
-                self.rivk_switched_internal
-                    .map(|randomness| randomness.circuit_value()),
+                layouter.namespace(|| "rivk_internal"),
+                self.rivk_internal.map(|rivk| rivk.circuit_value()),
             )?;
             let ivk_internal = commit_ivk(
                 config.sinsemilla_chip_1(),
@@ -1005,7 +971,7 @@ impl plonk::Circuit<pallas::Base> for Circuit {
                 layouter.namespace(|| "commit_ivk_internal"),
                 ak_for_internal,
                 nk.clone(),
-                rivk_switched_internal,
+                rivk_internal,
             )?;
             ivk_internal.inner().clone()
         };
@@ -1729,8 +1695,8 @@ fn synthesize_note_slot(
     // ---------------------------------------------------------------
 
     // Proves this note belongs to the prover's key. External notes use ivk
-    // (derived from rivk_switched in condition 5); internal (change) notes use
-    // ivk_internal (derived from rivk_switched_internal). Defense-by-rejection: if a
+    // (derived from rivk in condition 5); internal (change) notes use
+    // ivk_internal (derived from rivk_internal). Defense-by-rejection: if a
     // client witnesses the wrong `is_internal` flag, the mux selects the wrong
     // ivk and the address ownership check below rejects.
 
@@ -2708,7 +2674,8 @@ mod tests {
         assert!(prover.verify().is_err());
     }
 
-    // Condition 11 checks every slot against the voting receiver for its scope.
+    // Condition 11 copy-constraint: confirms that ivk from condition 5 (the signed
+    // note's key) is enforced in ALL per-note pk_d ownership checks via copy constraint.
     // If the per-note addresses use a different key, condition 11 fails even though
     // condition 10 (Merkle path) is skipped (v=0 dummy note).
     #[test]
@@ -2719,8 +2686,9 @@ mod tests {
         let mut circuit = t.circuit;
         let pi = t.instance.to_halo2_instance();
 
-        // The fixture uses fvk1 for its voting notes. Condition 11 copies
-        // the external voting IVK from condition 5 for this external slot.
+        // Build a note from a different key (fvk2). The circuit derives ivk1 in
+        // condition 5 (from fvk1, the signed note's key) and the copy constraint
+        // propagates ivk1 into every condition 11 per-note ownership check.
         // For this foreign slot: [ivk1] * g_d_fvk2 ≠ pk_d_fvk2, so condition 11 fails.
         let sk2 = voting_crypto_deps::random_spending_key(&mut rng);
         let fvk2: FullViewingKey = (&sk2).into();

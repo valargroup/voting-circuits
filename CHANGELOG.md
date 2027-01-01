@@ -4,9 +4,8 @@
 
 ### Changed
 
-- Delegation now supports distinct TX1 and voting receivers sharing the same
-  `ak` and `nk`. The delegation verifying key changes even though the public
-  inputs stay the same. Wallets and validators must coordinate the upgrade.
+- Build separate delegation bundles for switched receipts and change while
+  keeping the original TX1 receiver and the existing verification key.
 
 ## v0.16.1-rc.3 (2026-12-18)
 

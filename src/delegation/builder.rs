@@ -391,8 +391,7 @@ fn derive_synthetic_padding_note(
 /// Padding slots are not Orchard diversified addresses: `g_d_pad` is
 /// hash-to-curve under [`PADDING_PERSONALIZATION`] (domain-separated from
 /// Orchard's `DiversifyHash`) and `pk_d_pad = [ivk_external] * g_d_pad`.
-/// Pass the voting notes' full viewing key as `fvk`. When TX1 uses a different
-/// receiver, its key produces padding commitments that disagree with the proof.
+/// Use the original TX1 key even when real notes use a switched receiver.
 /// Callers must supply the same `slot_index`, `rho`, and `rseed` the
 /// delegation builder will see during proving (e.g. via
 /// [`PaddedNoteData`]) so the off-circuit `cmx`/`nullifier` agree with
@@ -793,6 +792,11 @@ pub fn build_delegation_bundle_with_output_value(
         return Err(DelegationBuildError::InvalidNoteCount(n_real));
     }
     let note_key = &real_notes[0].fvk;
+    let switched = note_key.to_bytes() != fvk.to_bytes();
+    let note_scope = real_notes[0].scope;
+    if switched && real_notes.iter().any(|note| note.scope != note_scope) {
+        return Err(DelegationBuildError::InconsistentAccount);
+    }
     // A full viewing key encodes ak || nk || rivk. Only rivk may differ.
     if note_key.to_bytes()[..64] != fvk.to_bytes()[..64]
         || real_notes
@@ -817,7 +821,7 @@ pub fn build_delegation_bundle_with_output_value(
     // Derive key material.
     let nk_val = voting_crypto_deps::nullifier_key(&fvk).circuit_value();
     let ak: SpendValidatingKey = fvk.clone().into();
-    let ivk = external_ivk_scalar(note_key, &ak);
+    let ivk = external_ivk_scalar(fvk, &ak);
 
     // Derive the nullifier domain for this round (ZIP §Nullifier Domains).
     let dom = derive_nullifier_domain(vote_round_id);
@@ -860,7 +864,7 @@ pub fn build_delegation_bundle_with_output_value(
             imt_nf_bounds: Value::known(input.imt_proof.nf_bounds),
             imt_leaf_pos: Value::known(input.imt_proof.leaf_pos),
             imt_path: Value::known(input.imt_proof.path),
-            is_internal: Value::known(matches!(input.scope, Scope::Internal)),
+            is_internal: Value::known(switched || matches!(input.scope, Scope::Internal)),
         };
 
         note_slots.push(slot);
@@ -1001,7 +1005,14 @@ pub fn build_delegation_bundle_with_output_value(
     // the proof + instance to the vote chain. The verifier only needs
     // the instance, proof, and verification key.
     let circuit = circuit::Circuit::from_note_unchecked(fvk, &signed_note, alpha)
-        .with_note_key(note_key)
+        .with_second_receiver(
+            note_key,
+            if switched {
+                note_scope
+            } else {
+                Scope::Internal
+            },
+        )
         .with_output_note(&output_note)
         .with_notes(notes)
         .with_van_comm_rand(van_comm_rand)
@@ -1304,8 +1315,22 @@ mod tests {
 
     #[test]
     fn split_receiver_binding() {
+        for scope in [Scope::External, Scope::Internal] {
+            check_receiver(scope, false);
+        }
+    }
+
+    #[test]
+    #[ignore = "generates two full delegation proofs"]
+    fn switched_receiver_real_proofs() {
+        for scope in [Scope::External, Scope::Internal] {
+            check_receiver(scope, true);
+        }
+    }
+
+    fn check_receiver(scope: Scope, prove: bool) {
         let values = &[13_000_000, 13_000_000];
-        let scopes = &[Scope::External, Scope::Internal];
+        let scopes = &[scope, scope];
         assert_eq!(values.len(), scopes.len());
         let mut rng = OsRng;
         let sk = voting_crypto_deps::random_spending_key(&mut rng);
@@ -1350,9 +1375,9 @@ mod tests {
         verify_bundle(&bundle);
         // Pin the helper used before signing to the builder's first padding slot.
         let slot = values.len();
-        let parts = synthetic_padding_note_parts(&switched, slot, rho, rseed).unwrap();
-        let original = synthetic_padding_note_parts(&fvk, slot, rho, rseed).unwrap();
-        assert_ne!(parts.cmx, original.cmx);
+        let parts = synthetic_padding_note_parts(&fvk, slot, rho, rseed).unwrap();
+        let alternate = synthetic_padding_note_parts(&switched, slot, rho, rseed).unwrap();
+        assert_ne!(parts.cmx, alternate.cmx);
         assert_known(&bundle.circuit.notes_for_testing()[slot].cm, |cm| {
             cm.coordinates().unwrap().x().to_repr() == parts.cmx
         });
@@ -1378,7 +1403,37 @@ mod tests {
         );
 
         // Keep the public inputs and notes, but substitute a different receiver witness.
-        let wrong = bundle.circuit.with_note_key(&fvk);
+        if prove {
+            let proof = super::super::prove::create_delegation_proof(
+                bundle.circuit.clone(),
+                &bundle.instance,
+            )
+            .unwrap();
+            super::super::prove::verify_delegation_proof(&proof, &bundle.instance).unwrap();
+        }
+        let (mixed, root) = make_real_note_inputs(
+            &switched,
+            values,
+            &[Scope::External, Scope::Internal],
+            &imt,
+            &mut rng,
+        );
+        assert!(matches!(
+            build_delegation_bundle(
+                mixed,
+                &fvk,
+                alpha,
+                output_recipient,
+                vote_round_id,
+                root,
+                van_comm_rand,
+                &imt,
+                &mut rng,
+                None
+            ),
+            Err(DelegationBuildError::InconsistentAccount)
+        ));
+        let wrong = bundle.circuit.with_second_receiver(&fvk, scope);
         assert!(MockProver::run(K, &wrong, vec![pi])
             .unwrap()
             .verify()
