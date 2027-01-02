@@ -104,6 +104,9 @@ jobs:
       - name: Test prepared proving on all circuits
         run: cargo test --locked prepared_proving_roundtrip -- --ignored --test-threads=1
 
+      - name: Prove and verify all six delegation receiver pairs
+        run: cargo test --locked --release --lib receiver_pair_real_proofs -- --ignored --test-threads=1
+
       - name: Check delegation benchmark
         env:
           RAYON_NUM_THREADS: 6
@@ -132,6 +135,9 @@ jobs:
 
       - name: Test LRZ preparation fallback on all circuits
         run: cargo test --locked --no-default-features --features lrz prepared_proving_roundtrip -- --ignored --test-threads=1
+
+      - name: Prove and verify all six delegation receiver pairs
+        run: cargo test --locked --release --lib --no-default-features --features lrz receiver_pair_real_proofs -- --ignored --test-threads=1
 
       - name: Check LRZ dependency graph
         run: |
