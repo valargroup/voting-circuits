@@ -17,7 +17,7 @@ const KEYSTONE_NOTE_VALUE: u64 = 1;
 pub use builder::{
     build_delegation_bundle, build_delegation_bundle_with_output_value,
     synthetic_padding_note_parts, DelegationBuildError, DelegationBundle, DelegationOutputValue,
-    PaddedNoteData, PrecomputedRandomness, RealNoteInput,
+    DelegationReceivers, PaddedNoteData, PrecomputedRandomness, RealNoteInput,
 };
 pub use circuit::{rho_binding_hash, van_commitment_hash, Circuit, Instance, K};
 pub use imt::{

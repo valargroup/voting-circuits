@@ -47,8 +47,8 @@ in `imt.rs` for delegation-only hashes.
    * **ak**: spend validating key (the long-lived public key for spend authorization).
    * **alpha**: a fresh random scalar used to rerandomize the spend authorization key for each transaction.
    * **rivk_original**: the original external randomness for the synthetic TX1 receiver.
-   * **rivk_switched**: the external randomness for voting notes and padding.
-   * **rivk_switched_internal**: the randomness (blinding factor) for the CommitIvk Sinsemilla commitment (internal/change scope).
+   * **rivk_switched** supplies the first voting receiver and padding.
+   * **rivk_switched_internal** supplies the second voting receiver.
    * **rcm_signed**: the note commitment trapdoor (randomness).
    * **g_d_signed**: the diversified generator from the note recipient's address.
    * **pk_d_signed**: the diversified transmission key from the note recipient's address.
@@ -70,7 +70,7 @@ in `imt.rs` for delegation-only hashes.
    * **cm**: note commitment, witnessed as an ECC point.
    * **path**: Sinsemilla-based Merkle authentication path (32 siblings).
    * **pos**: leaf position in the note commitment tree.
-   * **is_internal**: boolean flag — 1 for internal (change) scope notes, 0 for external scope notes.
+   * **use_second_receiver** selects the first voting receiver (0) or the second (1).
    * **imt_nf_bounds**: three sorted nullifier boundaries `[nf_lo, nf_mid, nf_hi]` from the K=2 punctured-range leaf.
    * **imt_leaf_pos**: position of the leaf in the IMT.
    * **imt_path**: Poseidon-based IMT Merkle authentication path (29 pure siblings).
@@ -83,8 +83,8 @@ in `imt.rs` for delegation-only hashes.
    * **remainder**: honestly `v_total mod 12,500,000`, witnessed as a free advice. Range-checked to `[0, 2^24)` rather than `[0, BALLOT_DIVISOR)` (see §8 "Soundness scope").
 
 - Internal wires (not public inputs, not free witnesses)
-   * **ivk**: derived in condition 5 (CommitIvk with external `rivk_switched`), shared with condition 11.
-   * **ivk_internal**: derived in condition 5 (CommitIvk with internal `rivk_switched_internal`), shared with condition 11.
+   * **ivk** is the first voting key derived in condition 5.
+   * **ivk_internal** is the second voting key derived in condition 5.
    * **cmx_1..5**: produced by per-note condition 9, consumed by condition 3.
    * **v_1..5**: produced by per-note condition 9, consumed by conditions 7 and 8.
 
@@ -143,8 +143,8 @@ The voter does not own a 1-zatoshi keystone note that the proof spends.
 The keystone branch's in-circuit conditions therefore sort into three
 buckets, useful for auditing future refactors:
 
-- **Protocol-relevant.** Condition 5 (the prover knows `(ak, nk, rivk_switched)`
-  consistent with the real-note slots' `ivk`); condition 4
+- **Protocol-relevant.** Condition 5 (the prover knows the shared `ak` and `nk` and
+  the randomness for both voting receivers); condition 4
   (`rk = [α]·SpendAuthG + ak`).
 - **Wallet-authorization binding (load-bearing as a chain).** Condition
   1 requires `v_signed = 1`, ensuring the wallet renders the spend.
@@ -259,7 +259,7 @@ Where:
 
 ## 5. CommitIvk & Diversified Address Integrity
 
-Purpose: proves the signed note's address belongs to the same key material `(ak, nk)`. Derives `ivk` (external) and `ivk_internal` — used by condition 11 for per-note ownership checks with scope selection.
+Condition 5 binds the signed note to the account and derives two voting keys for condition 11.
 
 ```
 ivk_signed = CommitIvk_rivk_original(ExtractP(ak_P), nk)
@@ -270,12 +270,17 @@ pk_d_signed = [ivk_signed] * g_d_signed
 
 Without address integrity, the nullifier integrity proves "I know (nk, rho, psi, cm) that produce this nullifier" and "I know ak such that rk = ak + [alpha] * G", but nothing ties ak to nk. A malicious prover could supply their own `ak` and someone else's `nk`.
 
-All three derivations reuse the same constrained `ak` and `nk`. The device recognizes
-the original TX1 receiver while the wallet selects switched receipts and change.
-The circuit checks each note against its selected scope. The two voting scopes
-have independent randomness witnesses. Using a single switched full viewing key
-for both scopes and deriving change from it are wallet policies. The proof
-establishes neither that a switch occurred nor how the randomness was derived.
+All three derivations reuse the same constrained `ak` and `nk`. TX1 keeps its
+original receiver. Each distinct pair of full viewing key and scope takes
+one voting receiver, regardless of how many notes use it. For example, both
+original and switched change fit together. Adding an original receipt would
+require a third receiver and a separate bundle.
+
+For a single viewing key, the builder assigns external then internal scope,
+preserving external padding even for change-only bundles. With mixed keys,
+the first note selects the first receiver and the other pair takes the second.
+Wallets decide which keys to accept. The proof establishes ownership under
+the shared account without establishing a switch or how the keys were derived.
 
 **Voting authority and threat model.** This prototype assigns delegation to the
 account's preserved RedPallas authority so existing devices can authorize TX1
@@ -297,12 +302,12 @@ Where:
 - **ak_P** — the spend validating key (shared with condition 4). `ExtractP(ak_P)` extracts its x-coordinate.
 - **nk** — the nullifier deriving key (shared with conditions 2, 12, 14).
 - **rivk_original** — the CommitIvk randomness for external scope, extracted from the full viewing key via `voting_crypto_deps::viewing_randomness(&fvk, Scope::External)`.
-- **rivk_switched** comes from the external scope of the voting notes’ viewing key.
-- **rivk_switched_internal** — the CommitIvk randomness for internal (change) scope, extracted via `voting_crypto_deps::viewing_randomness(&note_key, Scope::Internal)`.
+- **rivk_switched** uses the first voting receiver’s key and scope.
+- **rivk_switched_internal** uses the second voting receiver’s key and scope.
 - **g_d_signed** — the diversified generator from the note recipient's address.
 - **pk_d_signed** — the diversified transmission key from the note recipient's address.
 
-**Constructions:** Shared `circuit::address_ownership::prove_address_ownership` (CommitIvk + `[ivk]*g_d` + constrain to pk_d). Uses `CommitIvkChip`, `SinsemillaChip` (config 1), `EccChip` internally. Two additional `commit_ivk` calls derive the external and change keys for condition 11.
+**Constructions:** Shared `circuit::address_ownership::prove_address_ownership` (CommitIvk + `[ivk]*g_d` + constrain to pk_d). Uses `CommitIvkChip`, `SinsemillaChip` (config 1), `EccChip` internally. Two additional `commit_ivk` calls derive the two voting keys for condition 11.
 
 ## 6. Output Note Commitment Integrity
 
@@ -428,19 +433,19 @@ For padding (dummy) notes (v=0), the auth path is unconstrained — the builder 
 
 ## 11. Diversified Address Integrity (x5)
 
-Purpose: prove each note's address was derived from the correct scope-specific `ivk` established in condition 5.
+Each note must belong to a voting receiver derived in condition 5.
 
 ```
-selected_ivk = ivk + is_internal * (ivk_internal - ivk)
+selected_ivk = ivk + use_second_receiver * (ivk_internal - ivk)
 pk_d = [selected_ivk] * g_d
 ```
 
-The `q_scope_select` custom gate muxes between `ivk` (external scope) and `ivk_internal` (internal/change scope) based on the per-note `is_internal` flag. External notes use `ivk` derived from `rivk_switched`; internal (change) notes use `ivk_internal` derived from `rivk_switched_internal`. The gate constrains `is_internal` to be boolean.
+The `q_scope_select` gate constrains `use_second_receiver` to be boolean. The selected key must reproduce the note’s transmission key. The flag identifies the receiver even if both receivers use the same scope.
 
 Where:
-- **ivk** — the external-scope internal wire from condition 5.
-- **ivk_internal** — the internal-scope internal wire from condition 5.
-- **is_internal** — per-note boolean flag used directly by the `q_scope_select` gate for the mux.
+- **ivk** carries the first voting key from condition 5.
+- **ivk_internal** carries the second voting key from condition 5.
+- **use_second_receiver** — per-note boolean flag used directly by the `q_scope_select` gate for the mux.
 - **selected_ivk** — the muxed result, converted to `ScalarVar` for ECC multiplication.
 - **g_d** — the diversified generator from the note's address.
 - **pk_d** — the diversified transmission key from the note's address.
@@ -522,9 +527,9 @@ The result is constrained to the public input offsets in `GOV_NULL_PUBLIC_OFFSET
 
 - **"Why are padding (dummy) notes bound to the real ivk, and why not a real Orchard address?"** — Padding slots must still pass condition 11 (`pk_d = [selected_ivk] * g_d`) using the ivk derived in condition 5; otherwise the circuit would need a per-slot bypass that real notes could also exploit. Instead of constructing a real Orchard address with `fvk.address_at(...)` (which would burn an otherwise-spendable diversifier index on every proof and tie padding to a real receive-capable address), the builder synthesizes a padding pair outside the Orchard address API:
    - `g_d_pad = hash_to_curve("shielded-vote/padding-v1")(slot_index_le_bytes)` — domain-separated from Orchard's `DiversifyHash` and not derived through Orchard diversifier selection, so `(g_d_pad, pk_d_pad)` is intentionally not an `orchard::Address`.
-   - `pk_d_pad = [ivk_external] * g_d_pad` — satisfies condition 11 by construction. Padding always uses the **external** ivk (`is_internal = false`), independent of the real notes' scopes, so the `q_scope_select` mux selects `ivk_external` and the equality check holds.
+   - `pk_d_pad = [ivk] * g_d_pad` uses the first receiver (`use_second_receiver = false`). Wallets can call `DelegationReceivers::new` with the ordered keys and scopes before signing, then use its `synthetic_padding_note_parts` method. Keep the order and randomness identical when proving.
    - `rho`/`rseed` are sampled fresh (or replayed from `PrecomputedRandomness.padded_notes` for ZIP-244 sighash determinism), `psi`/`rcm` are derived from `rseed` exactly as Orchard does, and the note commitment / real nullifier are computed off-circuit by builder helpers that mirror Orchard's `NoteCommit` and `DeriveNullifier` bit-for-bit.
 
-   The padding note still has `v = 0`, so condition 10 skips the Merkle root check via `v * (root - nc_root) = 0` and the auth path can be `MerklePath::dummy(...)`. Conditions 9 (note commitment integrity), 11 (address ownership against `ivk_external`), 12 (real nullifier), 13 (IMT non-membership against `nf_imt_root`), and 14 (alternate nullifier publication) all run unconditionally on the synthesized values. The published `gov_null` for a padding slot is harmless — the consuming protocol can ignore alternate nullifiers from zero-value slots or treat them as no-ops.
+   The padding note still has `v = 0`, so condition 10 skips the Merkle root check via `v * (root - nc_root) = 0` and the auth path can be `MerklePath::dummy(...)`. Conditions 9 (note commitment integrity), 11 (address ownership against `ivk`), 12 (real nullifier), 13 (IMT non-membership against `nf_imt_root`), and 14 (alternate nullifier publication) all run unconditionally on the synthesized values. The published `gov_null` for a padding slot is harmless — the consuming protocol can ignore alternate nullifiers from zero-value slots or treat them as no-ops.
 
    Because the in-circuit `NoteCommit` and `DeriveNullifier` consume the witnessed `(g_d, pk_d, v, rho, psi, rcm)` directly and re-derive the commitment / nullifier from those bits, the synthetic `g_d_pad` is opaque to the circuit — it is just a domain-separated point chosen outside Orchard's address derivation flow. The `NoteSlotWitness` keeps `g_d`/`pk_d` typed as `NonIdentityPallasPoint` (carrying Orchard's non-identity invariant so an accidental identity fails at the construction site rather than only at proof time via `NonIdentityPoint::new`), but `cm` is relaxed to plain `pallas::Point` because Orchard's `NoteCommitment` newtype has a private constructor and synthetic padding commitments cannot be wrapped — condition 9 re-derives and constrain-equals `cm`, so a malformed point would still be rejected at proof time.
